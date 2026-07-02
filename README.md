@@ -49,7 +49,7 @@ All LLM/VLM calls (planning, grounding, feedback) go through `QwenClient` → Co
 |---|---|---|
 | Information-level Planning | ComfyUI (Qwen35Persistent → llama-server) | ✅ |
 | Content-level Planning | ComfyUI (Qwen35Persistent) | ✅ |
-| Web Search grounding | DuckDuckGo + Bing fallback, Qwen3.5 summary | ✅ |
+| Web Search grounding | Bing fallback, Qwen3.5 summary | ✅ |
 | Reason (commonsense / logical) | ComfyUI (Qwen35Persistent) | ✅ |
 | Reason (visual) | ComfyUI (Qwen35Persistent, vision workflow) | ✅ |
 | Memory (text-only) | JSON store | ✅ |
