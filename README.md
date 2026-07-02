@@ -165,15 +165,6 @@ qwen-image-agent/
     └── demo.py
 ```
 
-## Differences from the paper
-
-| Paper | This repo |
-|---|---|
-| MLLM = GPT-5.5-0424 (cloud API) | Qwen3.5-9B GGUF via ComfyUI persistent subprocess (fully local) |
-| Google Search API + Jina | DuckDuckGo + Bing fallback (no API key needed) |
-| Qwen-Image-2.0 backbone | Qwen-Image-Edit 2511 FP8 + Lightning 4-step LoRA |
-| Multimodal memory retriever | Text-only JSON memory |
-| Trained components | None — pure prompt/tool orchestration |
 
 ## License
 
