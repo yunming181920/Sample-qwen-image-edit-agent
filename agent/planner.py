@@ -1,0 +1,525 @@
+"""Context-Aware Planning at three levels (paper §3.3).
+
+  Information-level   identify the context gap; route each question to a grounding strategy
+  Content-level       assemble grounded context into a detailed generation prompt
+  Generation-level    allocate context across multi-image / multi-turn scenarios
+"""
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Dict, List, Optional
+
+from agent.qwen_client import QwenClient
+from agent.state import (
+    AgentState,
+    ContextQuestion,
+    GenerationContext,
+    MemoryContext,
+    ReasonContext,
+    Route,
+    SearchContext,
+    UserContext,
+)
+
+logger = logging.getLogger(__name__)
+
+
+# =====================================================================
+# Information-level Planning
+# =====================================================================
+
+INFO_PLANNING_SYSTEM = """\
+You are the Information-level Planner of an image generation agent.
+
+Given a user request, your job is to identify what context is MISSING and required
+to produce a faithful, well-aligned image. For each missing-context item, raise ONE
+explicit question, and route it to exactly one of:
+
+  - "reason"          if the answer can be inferred via commonsense, logical, or visual reasoning
+  - "web_search"      if the answer requires up-to-date or precise factual knowledge
+                      (numbers, dates, current events, stock prices, named entities)
+  - "image_search"    if the answer requires a visual reference (logos, character likenesses,
+                      landmarks, IP entities that the renderer cannot generate from text alone)
+  - "memory"          if the answer likely appeared in earlier conversation history or
+                      the user's stated preferences
+  - "none"            if no missing context is needed for this request
+
+Return JSON: {"questions": [{"question": str, "route": str, "rationale": str}]}
+
+Guidelines:
+  - Be precise. "What is the closing price of AMZN on 2023-08-04?" beats "stock info?".
+  - Prefer reasoning over search when the fact is well-known commonsense.
+  - Route to image_search whenever the user references a specific named visual that
+    the renderer cannot reproduce from text alone: branded product designs, IP/collab
+    artwork, logos, character likenesses, landmarks, specific clothing items, posters,
+    packaging. The renderer cannot draw "the official Uniqlo UT Gojo Satoru design"
+    from text — it needs a pixel reference.
+  - Avoid image_search only for objects that have a generic visual the renderer can
+    synthesize (a "red car", "a wooden chair", etc.).
+  - 0-6 questions is typical. Empty list is valid for fully-specified prompts.
+"""
+
+INFO_PLANNING_USER_TMPL = """\
+User request:
+\"\"\"{prompt}\"\"\"
+
+Reference images provided: {n_refs}
+Conversation turn index: {turn}
+Recent user preferences from profile: {profile}
+
+Return the JSON object only.
+"""
+
+
+class InformationPlanner:
+    def __init__(self, llm: QwenClient):
+        self.llm = llm
+
+    def plan(self, state: AgentState) -> List[ContextQuestion]:
+        user_ctx = state.user_context
+        profile = state.memory.user_profile
+        user_text = INFO_PLANNING_USER_TMPL.format(
+            prompt=user_ctx.prompt,
+            n_refs=len(user_ctx.reference_images),
+            turn=user_ctx.conversation_turn,
+            profile=json.dumps(profile, ensure_ascii=False) or "(none)",
+        )
+        data = self.llm.chat_json(
+            system=INFO_PLANNING_SYSTEM,
+            user=user_text,
+            temperature=0.0,
+            max_tokens=2048,
+        )
+        questions: List[ContextQuestion] = []
+        for q in data.get("questions", []):
+            try:
+                route = Route(q.get("route", "none"))
+            except ValueError:
+                route = Route.NONE
+            questions.append(
+                ContextQuestion(
+                    question=q.get("question", "").strip(),
+                    route=route,
+                    rationale=q.get("rationale", "").strip(),
+                )
+            )
+        questions = [q for q in questions if q.question]
+        state.questions = questions
+        state.trajectory.add(
+            action="information_planning",
+            description=f"raised {len(questions)} context questions",
+            inputs={"user_prompt": user_ctx.prompt},
+            outputs={"questions": [q.__dict__ for q in questions]},
+        )
+        logger.info(f"Information-level plan: {len(questions)} questions")
+        return questions
+
+
+# =====================================================================
+# Content-level Planning
+# =====================================================================
+
+# =====================================================================
+# Reference-anchored Content Planning (Path A)
+# =====================================================================
+#
+# When the grounding phase produced usable reference images (image_paths),
+# the renderer's job is a VISION task: read source image 1, read reference
+# image 2, and combine them per a short action instruction. The text prompt
+# should NOT re-describe what's already in the reference — describing the
+# reference in text causes the model to follow two conflicting signals
+# (visual + textual) and usually degrades the output.
+#
+# So instead of the long LLM-assembled paragraph, we classify the user's
+# intent into one of a small set of action templates and emit a ~20-token
+# instruction. The reference images do the rest.
+
+INTENT_CLASSIFIER_SYSTEM = """\
+You classify the intent of an image-edit request that has reference images available.
+
+Pick exactly one label:
+  - clothes_swap       the user wants the subject in image 1 to wear the outfit / garment
+                       shown in a reference image
+  - style_transfer     the user wants image 1 redrawn in the art style / medium of a
+                       reference image, with subject and composition preserved
+  - background_swap    the user wants the background / environment of image 1 replaced
+                       with the scene shown in a reference image
+  - hair_makeup_swap   the user wants the subject's hair, makeup, or accessories in image 1
+                       replaced with those shown in a reference image
+  - object_add         the user wants a specific object shown in a reference image added
+                       into image 1
+  - generic            none of the above; fall back to a generic "use as reference" instruction
+
+Return JSON: {"intent": str}
+"""
+
+# Canonical Qwen-Image-Edit-2511 prompt patterns.
+#
+# Sources:
+#   - NextDiffusion "Consistent Outfit Changes with Multi Qwen Image Edit 2511"
+#     https://www.nextdiffusion.ai/tutorials/consistent-outfit-changes-with-multi-qwen-image-edit-2511-in-comfyui
+#   - ComfyUI official 2511 docs
+#     https://docs.comfy.org/tutorials/image/qwen/qwen-image-edit-2511
+#   - Stable Diffusion Art "Qwen Image Edit: Multiple-image workflow"
+#     https://stable-diffusion-art.com/qwen-image-edit-multiple-images/
+#
+# Key conventions:
+#   1. The model edits image 1 (latent is initialized from it via VAEEncode),
+#      so it is *already* biased toward preserving image 1's identity,
+#      layout, and background. Do NOT spell out "keep face/pose/background
+#      unchanged" — that reads as conflicting guidance and confuses the
+#      sampler (we tried; it made things worse).
+#   2. The role of image 2 is conveyed by the verb ("change ... to ...",
+#      "redraw ... in ..."). One short sentence is the canonical form.
+#   3. Negative prompts in flow-matching edit models have weak effect
+#      compared to SD-style CFG. Keep them to quality terms only.
+INTENT_ACTION_TEMPLATES: Dict[str, str] = {
+    "clothes_swap":     "Change the outfit of image 1 to the outfit in image 2.",
+    "style_transfer":   "Redraw image 1 in the art style of image 2.",
+    "background_swap":  "Change the background of image 1 to the background in image 2.",
+    "hair_makeup_swap": "Change the hairstyle of image 1 to the hairstyle in image 2.",
+    "object_add":       "Add the object from image 2 into image 1.",
+    "generic":          "Edit image 1 using image 2 as the reference.",
+}
+
+# Quality-only negative prompts. Identity-bleed blockers were trimmed because
+# (a) they had no measurable effect on a flow-matching sampler and (b) heavy
+# "no second person / no different face" negatives seemed to over-suppress
+# and produce artefacts. If character pollution persists, the real fix is
+# upstream — pick a reference image that doesn't contain a face.
+INTENT_NEGATIVE_PROMPTS: Dict[str, str] = {
+    "clothes_swap":     "blurry, lowres, deformed hands, extra fingers, watermark, text",
+    "style_transfer":   "blurry, lowres, deformed hands, extra fingers, watermark, text",
+    "background_swap":  "blurry, lowres, deformed hands, extra fingers, watermark, text",
+    "hair_makeup_swap": "blurry, lowres, deformed hands, extra fingers, watermark, text",
+    "object_add":       "blurry, lowres, deformed hands, extra fingers, watermark, text",
+    "generic":          "blurry, lowres, deformed hands, extra fingers, watermark, text",
+}
+
+
+CONTENT_PLANNING_SYSTEM = """\
+You are the Content-level Planner of an image generation agent.
+
+Inputs:
+  - The original user request.
+  - Grounded context fragments from reasoning, web search, image search, memory, and feedback.
+
+Goal: assemble ALL of these into ONE polished, detailed generation prompt that the
+renderer (Qwen-Image-Edit) can execute. The output must explicitly specify:
+
+  - Subject:        the main entity / entities (with attributes)
+  - Layout:         spatial arrangement, count, positions, alignment
+  - Style:          art direction, medium, lighting, color palette
+  - Text elements:  any literal text strings that must appear in the image (use quotes)
+
+Rules:
+  - Be concrete. Don't say "include the company logo" — say "place the ACME logo top-left".
+  - Preserve every literal number, date, and quoted text from the grounded context exactly.
+  - When reference images exist, mention them by role: "use image 1 as the style reference".
+  - The result should be ONE generation prompt (paragraph form), not a JSON object.
+  - Also emit a one-line negative_prompt to suppress common failure modes.
+
+Return JSON: {"prompt": str, "negative_prompt": str}
+"""
+
+CONTENT_PLANNING_USER_TMPL = """\
+Original user request:
+\"\"\"{prompt}\"\"\"
+
+Reference images: {n_refs}
+
+Reasoning context:
+{reason}
+
+Web search context:
+{web}
+
+Image search references:
+{image_refs}
+
+Memory context:
+{memory}
+
+Feedback context (from prior round, if any):
+{feedback}
+
+Return the JSON object only.
+"""
+
+
+class ContentPlanner:
+    def __init__(self, llm: QwenClient):
+        self.llm = llm
+
+    def assemble(self, state: AgentState, feedback_summary: str = "") -> GenerationContext:
+        # Path A: when grounding produced reference images, the renderer's job
+        # is vision-led. Bypass the long LLM paragraph and emit a short action
+        # instruction so the text doesn't compete with the visual reference.
+        if state.search.image_paths:
+            return self._assemble_with_refs(state, feedback_summary=feedback_summary)
+        return self._assemble_text_only(state, feedback_summary=feedback_summary)
+
+    def _assemble_with_refs(
+        self, state: AgentState, feedback_summary: str = ""
+    ) -> GenerationContext:
+        """Reference-anchored path: classify intent, emit a short action template.
+
+        The prompt handed to the renderer is short on purpose. When the visual
+        reference is already in image 2, describing it again in text gives the
+        model two conflicting signals (visual + textual) and the result is
+        usually worse, not better. The renderer (Qwen-Image-Edit-Plus) reads
+        the reference pixels directly; the text just says *how* to combine.
+        """
+        user_ctx = state.user_context
+
+        # On feedback rounds we keep the same template (the reference hasn't
+        # changed); only the negative_prompt gets amended below.
+        if feedback_summary:
+            # Carry the previous prompt forward and let the feedback drive a
+            # small negative_prompt tweak rather than rewriting the instruction.
+            prev = state.generation.final_prompt if state.generation else ""
+            if prev:
+                gen = GenerationContext(
+                    final_prompt=prev,
+                    negative_prompt=f"{state.generation.negative_prompt if state.generation else ''} {feedback_summary}".strip(),
+                    reference_images=list(user_ctx.reference_images),
+                    extra={
+                        "intent": "feedback_carry",
+                        "questions_raised": [q.question for q in state.questions],
+                        "feedback_round": len(state.feedback_rounds),
+                    },
+                )
+                state.generation = gen
+                state.current_prompt = gen.final_prompt
+                state.trajectory.add(
+                    action="content_planning.refs.feedback_carry",
+                    description="kept short action prompt; appended feedback to negative_prompt",
+                    inputs={"feedback_summary": feedback_summary},
+                    outputs={"prompt": gen.final_prompt, "negative_prompt": gen.negative_prompt},
+                )
+                logger.info(
+                    f"Content-level plan (refs, feedback carry) — "
+                    f"prompt kept at {len(gen.final_prompt)} chars"
+                )
+                return gen
+
+        intent = self._classify_intent(user_ctx.prompt)
+        action = INTENT_ACTION_TEMPLATES.get(intent, INTENT_ACTION_TEMPLATES["generic"])
+        # Per-intent negative prompt — see INTENT_NEGATIVE_PROMPTS docstring
+        # for why clothes_swap / hair_makeup_swap need identity-bleed blockers.
+        default_negative = INTENT_NEGATIVE_PROMPTS.get(intent, INTENT_NEGATIVE_PROMPTS["generic"])
+        negative = user_ctx.negative_prompt or default_negative
+
+        gen = GenerationContext(
+            final_prompt=action,
+            negative_prompt=negative,
+            reference_images=list(user_ctx.reference_images),
+            extra={
+                "intent": intent,
+                "n_refs": len(state.search.image_paths),
+                "questions_raised": [q.question for q in state.questions],
+                "feedback_round": len(state.feedback_rounds),
+            },
+        )
+        state.generation = gen
+        state.current_prompt = gen.final_prompt
+        state.trajectory.add(
+            action="content_planning.refs",
+            description=f'intent="{intent}" -> short action prompt ({len(action)} chars)',
+            inputs={"user_prompt": user_ctx.prompt, "n_refs": len(state.search.image_paths)},
+            outputs={"intent": intent, "prompt": action, "negative_prompt": negative},
+        )
+        logger.info(
+            f"Content-level plan (refs path): intent={intent}, "
+            f"prompt={len(action)} chars ({len(state.search.image_paths)} refs)"
+        )
+        return gen
+
+    def _classify_intent(self, user_prompt: str) -> str:
+        """Classify user intent into one of INTENT_ACTION_TEMPLATES.
+
+        Falls back to 'generic' on any error so we always have a usable prompt.
+        """
+        try:
+            data = self.llm.chat_json(
+                system=INTENT_CLASSIFIER_SYSTEM,
+                user=user_prompt,
+                temperature=0.0,
+                max_tokens=64,
+            )
+            intent = (data.get("intent") or "").strip().lower()
+            if intent in INTENT_ACTION_TEMPLATES:
+                return intent
+            logger.warning(f"intent classifier returned unknown label {intent!r}; using generic")
+            return "generic"
+        except Exception as e:
+            logger.warning(f"intent classification failed ({e}); using generic")
+            return "generic"
+
+    def _assemble_text_only(
+        self, state: AgentState, feedback_summary: str = ""
+    ) -> GenerationContext:
+        """Original detailed-assembler path, used when no reference images exist."""
+        user_ctx = state.user_context
+        user_text = CONTENT_PLANNING_USER_TMPL.format(
+            prompt=user_ctx.prompt,
+            n_refs=len(user_ctx.reference_images),
+            reason=_format_reason(state.reason),
+            web=_format_search(state.search),
+            image_refs=_format_image_refs(state.search),
+            memory=_format_memory(state.memory),
+            feedback=feedback_summary or "(none)",
+        )
+        data = self.llm.chat_json(
+            system=CONTENT_PLANNING_SYSTEM,
+            user=user_text,
+            temperature=0.2,
+            max_tokens=1500,
+        )
+        gen = GenerationContext(
+            final_prompt=data.get("prompt", user_ctx.prompt).strip(),
+            negative_prompt=(data.get("negative_prompt", "") or user_ctx.negative_prompt).strip(),
+            reference_images=list(user_ctx.reference_images),
+            extra={
+                "questions_raised": [q.question for q in state.questions],
+                "feedback_round": len(state.feedback_rounds),
+            },
+        )
+        state.generation = gen
+        state.current_prompt = gen.final_prompt
+        state.trajectory.add(
+            action="content_planning.text_only",
+            description="assembled grounded context into detailed prompt (no refs)",
+            inputs={"feedback_summary": feedback_summary},
+            outputs={"prompt": gen.final_prompt, "negative_prompt": gen.negative_prompt},
+        )
+        logger.info(f"Content-level plan (text-only path) ready ({len(gen.final_prompt)} chars)")
+        return gen
+
+
+# =====================================================================
+# Generation-level Planning
+# =====================================================================
+
+GENLEVEL_PLANNING_SYSTEM = """\
+You are the Generation-level Planner of an image generation agent.
+
+You decide how to allocate generation context across multiple images and multiple
+conversation turns. For single-image single-turn requests, output a trivial plan.
+
+Modes for multi-image:
+  - "parallel"    images are independent and can be generated simultaneously
+  - "sequential"  image N depends on the output of image N-1
+  - "hybrid"      mix of the above
+
+For multi-turn: select which pieces of memory/history to carry forward to avoid
+context explosion.
+
+Return JSON: {"mode": str, "plan": [{"image_index": int, "depends_on": [int], "prompt": str, "carry_context": [str]}]}
+"""
+
+GENLEVEL_PLANNING_USER_TMPL = """\
+User request: {prompt}
+
+Number of target images: {n_images}
+Conversation turn: {turn}
+
+Assembled final prompt for image 1:
+\"\"\"{final_prompt}\"\"\"
+
+Memory summary available:
+{memory_summary}
+
+Return the JSON object only.
+"""
+
+
+class GenerationPlanner:
+    """Currently only used to record the plan; multi-image allocation is a thin
+    wrapper that defers to ContentPlanner for the single-image case. Real
+    multi-image orchestration would extend this."""
+
+    def __init__(self, llm: QwenClient):
+        self.llm = llm
+
+    def plan(
+        self,
+        state: AgentState,
+        n_images: int = 1,
+    ) -> List[Dict[str, Any]]:
+        user_ctx = state.user_context
+        if n_images <= 1 and user_ctx.conversation_turn == 0:
+            # Trivial fast path.
+            plan = [{
+                "image_index": 0,
+                "depends_on": [],
+                "prompt": state.current_prompt,
+                "carry_context": [],
+            }]
+            state.trajectory.add(
+                action="generation_planning",
+                description="single-image, single-turn — trivial plan",
+                outputs={"plan": plan},
+            )
+            return plan
+
+        memory_summary = _format_memory(state.memory)
+        user_text = GENLEVEL_PLANNING_USER_TMPL.format(
+            prompt=user_ctx.prompt,
+            n_images=n_images,
+            turn=user_ctx.conversation_turn,
+            final_prompt=state.current_prompt,
+            memory_summary=memory_summary or "(none)",
+        )
+        data = self.llm.chat_json(
+            system=GENLEVEL_PLANNING_SYSTEM,
+            user=user_text,
+            temperature=0.1,
+            max_tokens=1500,
+        )
+        plan = data.get("plan", []) or []
+        state.trajectory.add(
+            action="generation_planning",
+            description=f"mode={data.get('mode', 'parallel')} n_images={n_images}",
+            outputs={"mode": data.get("mode"), "plan": plan},
+        )
+        return plan
+
+
+# ----------------------------------------------------------------------
+# Formatters used by Content-level Planning
+# ----------------------------------------------------------------------
+
+def _format_reason(r: ReasonContext) -> str:
+    parts = []
+    if r.commonsense:
+        parts.append("commonsense: " + " | ".join(r.commonsense))
+    if r.logical:
+        parts.append("logical: " + " | ".join(r.logical))
+    if r.visual:
+        parts.append("visual: " + " | ".join(r.visual))
+    return "\n".join(parts) if parts else "(none)"
+
+
+def _format_search(s: SearchContext) -> str:
+    if not s.web_summaries:
+        return "(none)"
+    return "\n".join(f"- {x}" for x in s.web_summaries)
+
+
+def _format_image_refs(s: SearchContext) -> str:
+    if not s.image_refs:
+        return "(none)"
+    return "\n".join(f"- {x}" for x in s.image_refs)
+
+
+def _format_memory(m: MemoryContext) -> str:
+    parts = []
+    if m.history_snippets:
+        parts.append("history: " + " | ".join(m.history_snippets))
+    if m.user_profile:
+        parts.append("profile: " + json.dumps(m.user_profile, ensure_ascii=False))
+    if m.kb_excerpts:
+        parts.append("kb: " + json.dumps(m.kb_excerpts, ensure_ascii=False))
+    return "\n".join(parts) if parts else "(none)"

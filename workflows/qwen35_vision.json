@@ -1,0 +1,28 @@
+{
+  "0": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "__INPUT_IMAGE__": true
+    }
+  },
+  "1": {
+    "class_type": "Qwen35Persistent",
+    "inputs": {
+      "system_prompt": "__SYSTEM__",
+      "user_prompt": "__USER__",
+      "max_tokens": "__MAX_TOKENS__",
+      "temperature": "__TEMPERATURE__",
+      "top_p": "__TOP_P__",
+      "top_k": "__TOP_K__",
+      "repeat_penalty": "__REPEAT_PENALTY__",
+      "enable_thinking": false,
+      "image": ["0", 0]
+    }
+  },
+  "2": {
+    "class_type": "ShowText|pysssss",
+    "inputs": {
+      "text": ["1", 0]
+    }
+  }
+}
