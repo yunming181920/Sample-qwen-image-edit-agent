@@ -1,5 +1,13 @@
 # Qwen-Image-Agent
 
+> 🌐 **语言 / Language：** [English](#en) ｜ [简体中文](#zh)
+
+---
+
+<a id="en"></a>
+
+# Qwen-Image-Agent
+
 A reproduction-in-spirit of [Qwen-Image-Agent (Zhang et al., 2026)](https://arxiv.org/abs/2606.26907) — a unified agentic framework that bridges the **Context Gap** between sparse user requests and the rich generation context that an image model actually needs.
 
 The agent treats the user request as *partial context* and progressively builds the full *generation context* through **Context-Aware Planning** + **Context Grounding**, before handing off to a renderer.
@@ -49,7 +57,7 @@ All LLM/VLM calls (planning, grounding, feedback) go through `QwenClient` → Co
 |---|---|---|
 | Information-level Planning | ComfyUI (Qwen35Persistent → llama-server) | ✅ |
 | Content-level Planning | ComfyUI (Qwen35Persistent) | ✅ |
-| Web Search grounding | Bing fallback, Qwen3.5 summary | ✅ |
+| Web Search grounding | DuckDuckGo + Bing fallback, Qwen3.5 summary | ✅ |
 | Reason (commonsense / logical) | ComfyUI (Qwen35Persistent) | ✅ |
 | Reason (visual) | ComfyUI (Qwen35Persistent, vision workflow) | ✅ |
 | Memory (text-only) | JSON store | ✅ |
@@ -166,6 +174,232 @@ qwen-image-agent/
 ```
 
 
+## Web search backend
+
+The agent searches the web with **no external API key** — it scrapes search engines directly from the local machine via the [`ddgs`](https://pypi.org/project/ddgs/) package (the `duckduckgo-search` rename):
+
+| Layer | Engine | Behavior |
+|---|---|---|
+| Web text search | **DuckDuckGo** (`ddgs.text`) | Primary. Summarized by Qwen3.5 before grounding. Retried up to `WEB_SEARCH_RETRIES` times with a fresh `DDGS()` each attempt (resets the primp connection pool / cookie jar / TLS state). |
+| Image search | **DuckDuckGo** (`ddgs.images`) → **Bing** fallback (`cn.bing.com` scrape) | DDG first; if it returns nothing (e.g. GFW-blocked), fall back to Bing, which is reachable directly from CN networks. |
+
+Notes:
+- **Proxy**: `ddgs` inherits `HTTPS_PROXY`/`HTTP_PROXY` from the environment, but the common mihomo/clash proxy at `:7890` breaks TLS for the engines `ddgs` scrapes. The wrapper clears proxy env vars around every call by default; set `WEB_SEARCH_PROXY` in `.env` to opt back into a proxy.
+- **CN networks**: DuckDuckGo is GFW-blocked. Set `WEB_SEARCH_DISABLE_DDG=1` (the default in `.env.example`) to skip DDG entirely — image search goes straight to Bing, and web text search returns `[]` (no Bing web fallback is implemented, since image-edit prompts don't need it). Unset it outside CN to use DuckDuckGo for both.
+
+All search runs **locally** — there is no cloud search API call. See `agent/web_search.py`.
+
+## Differences from the paper
+
+| Paper | This repo |
+|---|---|
+| MLLM = GPT-5.5-0424 (cloud API) | Qwen3.5-9B GGUF via ComfyUI persistent subprocess (fully local) |
+| Google Search API + Jina | DuckDuckGo + Bing fallback (no API key needed) |
+| Qwen-Image-2.0 backbone | Qwen-Image-Edit 2511 FP8 + Lightning 4-step LoRA |
+| Multimodal memory retriever | Text-only JSON memory |
+| Trained components | None — pure prompt/tool orchestration |
+
 ## License
 
 MIT.
+
+---
+
+<a id="zh"></a>
+
+# Qwen-Image-Agent（简体中文）
+
+本项目是对 [Qwen-Image-Agent (Zhang et al., 2026)](https://arxiv.org/abs/2606.26907) 论文的「精神复现」——一个统一的智能体框架，旨在弥合「稀疏的用户请求」与「图像模型实际所需的丰富生成上下文」之间的**上下文鸿沟（Context Gap）**。
+
+该智能体把用户请求视为*部分上下文*，通过**上下文感知规划（Context-Aware Planning）**与**上下文锚定（Context Grounding）**逐步构建出完整的*生成上下文*，最后再交给渲染器处理。
+
+**单一 ComfyUI 后端**：文本推理、多模态推理与图像生成全部在同一台机器上通过 ComfyUI 完成，无需任何外部 API 密钥。
+
+## 架构
+
+一个 ComfyUI 进程同时承担两种角色：
+
+| 组件 | 作用 | 生命周期 |
+|---|---|---|
+| Qwen-Image-Edit 2511 FP8 + Lightning 4 步 LoRA | 图像生成 | 由 ComfyUI 的模型管理器按需加载 |
+| Qwen35Persistent 自定义节点 | 通过常驻的 `llama-server` 子进程运行 Qwen3.5（LLM + VLM） | 首次推理时懒启动，之后持续复用 |
+
+`Qwen35Persistent` 节点（`comfyui_nodes/qwen35_persistent/`）会在每个 ComfyUI 进程中仅启动一次 `llama-server`，并在之后每次 LLM/VLM 调用中复用它。该子进程位于 ComfyUI 的进程树中，在 ComfyUI 退出时通过 `atexit` 被回收。
+
+ComfyUI 自行管理其显存。在 16 GB 显存的 GPU 上，Qwen3.5-9B Q4_K_M（约 6 GB）与 FP8 编辑模型（约 10 GB 工作集）可以共存；如果显存吃紧，可降级为 Qwen3.5-4B。
+
+## 流水线
+
+```
+UserContext（文本 + 可选参考图像）
+  │
+  ├─ 1. 信息层规划（Information-level Planning）   识别缺失的上下文
+  │
+  ├─ 2. 上下文锚定（Context Grounding）            并行收集缺失上下文
+  │     ├─ 推理 Reason   常识/逻辑（文本）              视觉（Qwen3.5 + 图像）
+  │     ├─ 搜索 Search   网页（DuckDuckGo + Qwen3.5 摘要）   图像（逐图 Qwen3.5 打分）
+  │     ├─ 记忆 Memory   对话历史 + 用户画像
+  │     └─ 反馈 Feedback Qwen3.5 清单评估（迭代式）
+  │
+  ├─ 3. 内容层规划（Content-level Planning）       改写为详细提示词
+  │
+  ├─ 4. 生成（Generation）                         ComfyUI Qwen-Image-Edit 2511 + Lightning 4 步
+  │       ↓
+  │    反馈                                         VLM 评估；若不通过 → 回到第 3 步，最多 N 轮
+  │
+  └─ 5. 生成层规划（Generation-level Planning）    多图分配（为未来预留的接口）
+```
+
+所有 LLM/VLM 调用（规划、锚定、反馈）都经由 `QwenClient` → ComfyUI HTTP → `Qwen35Persistent` 节点 → `llama-server` 子进程完成。图像生成则通过 ComfyUI 标准的 `KSampler` 路径完成。
+
+## 端到端可用的功能
+
+| 模块 | 后端 | 状态 |
+|---|---|---|
+| 信息层规划 | ComfyUI（Qwen35Persistent → llama-server） | ✅ |
+| 内容层规划 | ComfyUI（Qwen35Persistent） | ✅ |
+| 网页搜索锚定 | DuckDuckGo + Bing 兜底 + Qwen3.5 摘要 | ✅ |
+| 推理（常识 / 逻辑） | ComfyUI（Qwen35Persistent） | ✅ |
+| 推理（视觉） | ComfyUI（Qwen35Persistent，视觉工作流） | ✅ |
+| 记忆（纯文本） | JSON 存储 | ✅ |
+| 生成 | ComfyUI + Qwen-Image-Edit 2511 FP8 + Lightning 4 步 LoRA | ✅ |
+| 反馈回路 | ComfyUI（Qwen35Persistent 视觉评估） | ✅ |
+| 图像搜索重排 | 逐图 Qwen3.5 打分（ComfyUI 视觉工作流） | ✅ |
+| 多图编辑 | ComfyUI `qwen_image_edit_multi.json` + 网页搜索参考图 | ✅ |
+
+## 安装
+
+```bash
+pip install -r requirements.txt
+cp .env.example .env
+# 将 QWEN35_MODEL / QWEN35_MMPROJ 指向你的 GGUF 文件
+# （默认值与下文目录结构一致）。
+```
+
+### ComfyUI 依赖
+
+1. **ComfyUI 本体**，运行在 `COMFYUI_ENDPOINT`（默认 `http://localhost:8188`）。请从本项目目录启动 ComfyUI，以便 `python-dotenv` 能为自定义节点加载 `.env`。
+2. **Qwen-Image-Edit 2511 FP8** 放入 `models/diffusion_models/`；此外还需将 Qwen3-4B FP8 文本编码器放入 `models/text_encoders/`、Qwen-Image 的 VAE 放入 `models/vae/`、4 步 Lightning LoRA 放入 `models/loras/`。文件名在 `workflows/qwen_image_edit.json` 中配置。
+3. **Qwen3.5-9B GGUF** 与 `mmproj-BF16.gguf` 投影器放入 `models/LLM/Qwen3.5-9B-GGUF/`。
+4. **Qwen35Persistent 自定义节点** —— 从本仓库软链接到 ComfyUI：
+
+   ```bash
+   ln -s /home/user/github/qwen-image-agent/comfyui_nodes/qwen35_persistent \
+         /home/user/github/ComfyUI/custom_nodes/qwen35_persistent
+   ```
+
+   重启 ComfyUI 并验证：
+
+   ```bash
+   curl -s http://localhost:8188/object_info/Qwen35Persistent | head
+   ```
+
+5. **[ComfyUI-Custom-Scripts](https://github.com/pythongosssss/ComfyUI-Custom-Scripts)**（pysssss）—— 提供 `ShowText|pysssss` 节点，用于通过 history API 输出文本结果。
+6. **`llama-server`** 二进制文件，需用 HIP/ROCm（AMD 显卡）或 CUDA（NVIDIA 显卡）从 llama.cpp 源码编译。将其绝对路径设置到 `QWEN35_LLBIN`。
+
+### 支持的 Qwen3.5 模型
+
+任意 Qwen3.5 GGUF 都可用 —— 把 `QWEN35_MODEL` 指向它即可。在 16 GB 显存上，较小的模型与图像模型共存时更宽裕：
+
+- `Qwen3.5-0.8B`（FP16 约 2 GB）
+- `Qwen3.5-2B`（FP16 约 5 GB）
+- `Qwen3.5-4B`（FP16 约 9 GB）—— 当 9B 显存吃紧时推荐
+- `Qwen3.5-9B`（FP16 约 20 GB，4-bit 约 7 GB）—— 默认，质量最佳
+
+自定义节点直接从环境变量（`QWEN35_*`）读取配置，因此 ComfyUI 进程必须能看到这些变量。要么从本目录启动 ComfyUI，要么把 `.env` 软链接或拷贝到 ComfyUI 工作目录。
+
+## 用法
+
+```python
+import asyncio
+from agent import QwenImageAgent, UserContext
+
+async def main():
+    agent = QwenImageAgent()
+    user_ctx = UserContext(
+        prompt="Generate a stock information card for Amazon.com Inc. (AMZN) on 2023-08-04.",
+        reference_images=[],            # 路径或 URL 列表
+        user_id="demo_user",
+    )
+    result = await agent.run(user_ctx)
+    print(result.final_image_path)
+    for step in result.trajectory.steps:
+        print(step)
+
+asyncio.run(main())
+```
+
+命令行：
+
+```bash
+python main.py --prompt "Draw a parking lot with 5 red cars, 3 blue cars, and 2 black cars." \
+               --output ./out.png
+```
+
+多图搜索编辑演示：
+
+```bash
+python -m examples.demo
+```
+
+## 项目结构
+
+```
+qwen-image-agent/
+├── comfyui_nodes/
+│   └── qwen35_persistent/    # ComfyUI 自定义节点（软链接进 ComfyUI/custom_nodes/）
+│       ├── __init__.py
+│       ├── server.py         # PersistentServer：llama-server 子进程 + 对话
+│       ├── node.py           # Qwen35Persistent ComfyUI 节点
+│       └── README.md
+├── agent/
+│   ├── core.py               # QwenImageAgent 编排器
+│   ├── state.py              # UserContext / GenerationContext / Trajectory
+│   ├── planner.py            # 信息层 / 内容层 / 生成层规划
+│   ├── grounding.py          # 推理 / 搜索 / 记忆 / 反馈锚定
+│   ├── qwen_client.py        # 通过 ComfyUI HTTP 调用 Qwen3.5（文本 + 视觉）
+│   ├── comfyui_client.py     # ComfyUI HTTP 客户端（图像生成 + 文本工作流）
+│   ├── web_search.py         # DuckDuckGo + Bing 兜底封装
+│   └── memory_store.py       # 持久化文本记忆
+├── workflows/
+│   ├── qwen_image_edit.json        # 单图 Qwen-Image-Edit 2511 + Lightning 4 步
+│   ├── qwen_image_edit_multi.json  # 多图（TextEncodeQwenImageEditPlus）
+│   ├── qwen35_text.json            # Qwen3.5 文本推理 → ShowText
+│   └── qwen35_vision.json          # Qwen3.5 视觉推理 → ShowText
+├── data/
+│   └── memory/               # JSON 记忆存储（自动创建）
+├── config.py
+├── main.py
+└── examples/
+    └── demo.py
+```
+
+
+## 网页搜索后端
+
+智能体搜索网页时**无需任何外部 API 密钥** —— 它通过 [`ddgs`](https://pypi.org/project/ddgs/) 包（`duckduckgo-search` 的新名）直接在本机抓取搜索引擎：
+
+| 层级 | 引擎 | 行为 |
+|---|---|---|
+| 网页文本搜索 | **DuckDuckGo**（`ddgs.text`） | 主力。锚定前先由 Qwen3.5 做摘要。每次重试都新建一个 `DDGS()`（重置 primp 连接池 / cookie / TLS 状态），最多重试 `WEB_SEARCH_RETRIES` 次。 |
+| 图像搜索 | **DuckDuckGo**（`ddgs.images`） → **Bing** 兜底（抓取 `cn.bing.com`） | 先用 DDG；若返回为空（例如被 GFW 拦截），则回退到 Bing —— Bing 在国内网络可直连。 |
+
+说明：
+- **代理**：`ddgs` 会继承环境里的 `HTTPS_PROXY`/`HTTP_PROXY`，但常见的 `:7890` mihomo/clash 代理会让 `ddgs` 抓取的引擎 TLS 握手失败。封装层默认在每次调用前后清空这些代理变量；如需走代理，在 `.env` 中设置 `WEB_SEARCH_PROXY`。
+- **国内网络**：DuckDuckGo 被 GFW 拦截。设置 `WEB_SEARCH_DISABLE_DDG=1`（`.env.example` 的默认值）即可完全跳过 DDG —— 图像搜索直接走 Bing，网页文本搜索返回 `[]`（未实现 Bing 网页兜底，因为图像编辑类提示词用不上）。在海外时可取消该设置，对两者都启用 DuckDuckGo。
+
+所有搜索都在**本地**运行 —— 不存在任何云端搜索 API 调用。详见 `agent/web_search.py`。
+
+## 与论文的差异
+
+| 论文 | 本仓库 |
+|---|---|
+| MLLM = GPT-5.5-0424（云端 API） | 经 ComfyUI 常驻子进程的 Qwen3.5-9B GGUF（完全本地） |
+| Google Search API + Jina | DuckDuckGo + Bing 兜底（无需 API 密钥） |
+| Qwen-Image-2.0 主干 | Qwen-Image-Edit 2511 FP8 + Lightning 4 步 LoRA |
+| 多模态记忆检索器 | 纯文本 JSON 记忆 |
+| 训练得到的组件 | 无 —— 纯提示词/工具编排 |
+
+## 许可证
+
+MIT。
