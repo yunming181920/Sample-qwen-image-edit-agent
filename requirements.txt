@@ -3,3 +3,4 @@ ddgs>=9.0.0           # DuckDuckGo search client (renamed from duckduckgo-search
 python-dotenv>=1.0.0
 pydantic>=2.5.0
 Pillow>=10.0.0
+gradio>=4.44.0        # Web UI — `python app.py`
