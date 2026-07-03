@@ -15,9 +15,11 @@ from agent.state import (
     AgentState,
     ContextQuestion,
     GenerationContext,
+    ImageRole,
     MemoryContext,
     ReasonContext,
     Route,
+    Scenario,
     SearchContext,
     UserContext,
 )
@@ -45,11 +47,48 @@ explicit question, and route it to exactly one of:
                       the user's stated preferences
   - "none"            if no missing context is needed for this request
 
-Return JSON: {"questions": [{"question": str, "route": str, "rationale": str}]}
+For every image_search question you MUST also assign an `image_role`:
+
+  - "subject"     the entity is the PRIMARY character/object being drawn or edited.
+                  It will fill the renderer's source canvas (LoadImage node 5).
+                  Examples: "TOTK Link", "Spiderman", "my pet dog".
+  - "attribute"   the entity is a reference attribute to apply TO the subject —
+                  an outfit, hairstyle, background scene, art style, or object-to-add.
+                  It will fill an `__EXTRA_IMAGE_N__` slot.
+                  Examples: "Uniqlo UT Gojo Satoru t-shirt", "Van Gogh's Starry Night",
+                  "the lamp from the user's living room".
+  - "none"        non-image_search questions.
+
+Return JSON: {"questions": [{"question": str, "route": str, "rationale": str, "image_role": str}]}
 
 Guidelines:
   - Be precise. "What is the closing price of AMZN on 2023-08-04?" beats "stock info?".
   - Prefer reasoning over search when the fact is well-known commonsense.
+  - DECOMPOSE FIRST, THEN ROUTE. Before routing, list every distinct named visual
+    entity in the request that the renderer cannot synthesize from text alone, and
+    emit ONE image_search question PER such entity. Examples of entities that ALWAYS
+    need their own image_search query:
+      * Named characters from games/anime/movies ("TOTK Link", "Gojo Satoru",
+        "Kingdom Hearts Sora") — each character gets its own query.
+      * Branded products / collab items / specific clothing designs
+        ("Uniqlo UT Gojo Satoru t-shirt", "Nike Air Jordan 1 Chicago") — the
+        product gets its own query.
+      * Logos, landmarks, packaging, posters, official artwork.
+    A multi-entity edit (e.g., "character X wearing Y", "X redrawn in style of Y",
+    "X holding Y") almost ALWAYS needs SEPARATE image_search queries — one query
+    for X (the subject) and one for Y (the attribute/style/object). A single query
+    will not return both, and the renderer cannot combine what it has not seen.
+  - ROLE EXAMPLES:
+      "TOTK Link wearing Uniqlo Gojo t-shirt"
+        → Q1 (image_search, role=subject)   "What does TOTK Link look like?"
+        → Q2 (image_search, role=attribute) "What is the design of the Uniqlo Gojo t-shirt?"
+      "Redraw my photo in Van Gogh's Starry Night style"
+        → Q1 (image_search, role=attribute) "Visual reference of Van Gogh's Starry Night"
+        (subject = user's photo; no image_search needed for it)
+      "Spiderman"
+        → Q1 (image_search, role=subject)   "What does Spiderman look like?"
+      "Draw the Eiffel Tower at sunset"
+        → Q1 (image_search, role=subject)   "Visual reference of the Eiffel Tower"
   - Route to image_search whenever the user references a specific named visual that
     the renderer cannot reproduce from text alone: branded product designs, IP/collab
     artwork, logos, character likenesses, landmarks, specific clothing items, posters,
@@ -97,11 +136,19 @@ class InformationPlanner:
                 route = Route(q.get("route", "none"))
             except ValueError:
                 route = Route.NONE
+            # image_role only meaningful for IMAGE_SEARCH; coerce otherwise.
+            try:
+                role = ImageRole(q.get("image_role", "none"))
+            except ValueError:
+                role = ImageRole.NONE
+            if route != Route.IMAGE_SEARCH:
+                role = ImageRole.NONE
             questions.append(
                 ContextQuestion(
                     question=q.get("question", "").strip(),
                     route=route,
                     rationale=q.get("rationale", "").strip(),
+                    image_role=role,
                 )
             )
         questions = [q for q in questions if q.question]
@@ -253,10 +300,17 @@ class ContentPlanner:
         self.llm = llm
 
     def assemble(self, state: AgentState, feedback_summary: str = "") -> GenerationContext:
-        # Path A: when grounding produced reference images, the renderer's job
-        # is vision-led. Bypass the long LLM paragraph and emit a short action
-        # instruction so the text doesn't compete with the visual reference.
-        if state.search.image_paths:
+        # Path A (edit scenarios): when there is at least one reference image
+        # available — either from search grounding OR uploaded by the user —
+        # the renderer's job is vision-led. Bypass the long LLM paragraph and
+        # emit a short action instruction so the text doesn't compete with
+        # the visual reference.
+        #
+        # Path B (pure T2I): no references at all → long-form LLM assembler.
+        has_any_ref = bool(state.search.image_paths) or bool(
+            state.user_context.reference_images
+        )
+        if state.scenario != Scenario.TEXT_TO_IMAGE and has_any_ref:
             return self._assemble_with_refs(state, feedback_summary=feedback_summary)
         return self._assemble_text_only(state, feedback_summary=feedback_summary)
 

@@ -36,7 +36,14 @@ from agent.grounding import (
 from agent.memory_store import MemoryStore
 from agent.planner import ContentPlanner, GenerationPlanner, InformationPlanner
 from agent.qwen_client import QwenClient
-from agent.state import AgentState, UserContext
+from agent.state import (
+    AgentState,
+    ContextQuestion,
+    ImageRole,
+    Route,
+    Scenario,
+    UserContext,
+)
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -98,6 +105,10 @@ class QwenImageAgent:
         # 1. Information-level Planning
         self.info_planner.plan(state)
 
+        # Classify scenario RIGHT AFTER planning — drives downstream routing.
+        state.scenario = classify_scenario(user_context, state.questions)
+        logger.info(f"Classified scenario: {state.scenario.value}")
+
         # 2. Reason + Search grounding (parallel)
         await self._ground_parallel(state)
 
@@ -107,22 +118,15 @@ class QwenImageAgent:
         # ============================================================
         # PHASE 2: Render + feedback loop
         # ============================================================
-        # Choose workflow template based on whether search grounding
-        # produced usable reference images. The multi-image template
-        # feeds them to TextEncodeQwenImageEditPlus so the model can
-        # ground the edit on the actual visual references rather than
-        # only on the text prompt's description of them.
-        extra_refs = state.search.image_paths[:2]
-        workflow_path = (
-            settings.workflow_multi_path
-            if (extra_refs and Path(settings.workflow_multi_path).exists())
-            else settings.workflow_path
+        # Scenario-branched routing. Each scenario picks its own workflow
+        # template and image-slot assignment.
+        workflow_path, input_image_for_render, extra_refs = self._route_by_scenario(state)
+        logger.info(
+            f"Render plan: scenario={state.scenario.value} "
+            f"workflow={Path(workflow_path).name} "
+            f"source={'(placeholder/T2I)' if input_image_for_render is None else Path(input_image_for_render).name} "
+            f"extras={[Path(p).name for p in extra_refs]}"
         )
-        if extra_refs:
-            logger.info(
-                f"Using multi-image workflow with {len(extra_refs)} reference(s) "
-                f"from web search"
-            )
 
         async with self.comfyui as comfy:
             gen_result = None
@@ -132,7 +136,7 @@ class QwenImageAgent:
                     workflow_template_path=workflow_path,
                     prompt=state.current_prompt,
                     negative_prompt=state.generation.negative_prompt,
-                    input_image_path=_first_ref(user_context.reference_images),
+                    input_image_path=input_image_for_render,
                     seed=user_context.seed,
                     steps=user_context.steps,
                     cfg=user_context.cfg,
@@ -217,6 +221,57 @@ class QwenImageAgent:
         search_task = loop.run_in_executor(None, self.search_g.ground, state)
         await asyncio.gather(reason_task, search_task)
 
+    def _route_by_scenario(
+        self, state: AgentState
+    ) -> tuple[str, Optional[str], list[str]]:
+        """Pick (workflow_path, source_image_path, extra_image_paths) per scenario.
+
+        - TEXT_TO_IMAGE: dedicated T2I workflow (no LoadImage). source=None,
+          extras=[]. Caller's render() handles placeholder fallback if the
+          T2I workflow file is missing or the model rejects empty latents.
+        - EDIT_WITH_USER_IMAGE: user_image as source; if search found ≥1
+          attribute ref, use the multi workflow with that as extra.
+        - SMART_TEXT_TO_EDIT: subject image → source; attribute image(s) →
+          extras; multi workflow when both roles filled, else single.
+        """
+        single = settings.workflow_path
+        multi = settings.workflow_multi_path
+        t2i = getattr(settings, "workflow_t2i_path", None)
+
+        user_ref = _first_ref(state.user_context.reference_images)
+        by_role = state.search.images_by_role  # {"subject": path, "attribute": path}
+        subject_path = by_role.get(ImageRole.SUBJECT.value)
+        attribute_paths = [
+            p for r, p in by_role.items() if r == ImageRole.ATTRIBUTE.value
+        ]
+
+        if state.scenario == Scenario.TEXT_TO_IMAGE:
+            workflow = t2i if (t2i and Path(t2i).exists()) else single
+            return workflow, None, []
+
+        if state.scenario == Scenario.EDIT_WITH_USER_IMAGE:
+            extras = attribute_paths[:2]
+            # If no attribute found but other search refs exist, use them.
+            if not extras:
+                extras = [
+                    p for p in state.search.image_paths
+                    if p != user_ref
+                ][:2]
+            workflow = multi if (extras and Path(multi).exists()) else single
+            return workflow, user_ref, extras
+
+        # SMART_TEXT_TO_EDIT
+        if subject_path and attribute_paths:
+            workflow = multi if Path(multi).exists() else single
+            return workflow, subject_path, attribute_paths[:2]
+        if subject_path:
+            # Only subject found (e.g., "draw Spiderman") — single-image edit
+            # treating the subject image as the canvas to refine.
+            return single, subject_path, []
+        # Planner raised image_search but nothing survived grounding — degrade.
+        workflow = t2i if (t2i and Path(t2i).exists()) else single
+        return workflow, None, []
+
 
 def _first_ref(refs: List[str]) -> Optional[str]:
     """Return the first reference image path, or None if empty/URL."""
@@ -228,3 +283,23 @@ def _first_ref(refs: List[str]) -> Optional[str]:
         if Path(r).exists():
             return r
     return None
+
+
+def classify_scenario(
+    user_context: UserContext, questions: List[ContextQuestion]
+) -> Scenario:
+    """Decide which of the 3 scenarios this request falls into.
+
+    Rules (no LLM, deterministic):
+      - User uploaded ≥1 image              → EDIT_WITH_USER_IMAGE
+      - No user image but ≥1 image_search Q → SMART_TEXT_TO_EDIT
+      - Otherwise                           → TEXT_TO_IMAGE
+
+    Called from QwenImageAgent.run() right after InformationPlanner finishes,
+    so the planner's analysis drives the scenario.
+    """
+    if _first_ref(user_context.reference_images) is not None:
+        return Scenario.EDIT_WITH_USER_IMAGE
+    if any(q.route == Route.IMAGE_SEARCH for q in questions):
+        return Scenario.SMART_TEXT_TO_EDIT
+    return Scenario.TEXT_TO_IMAGE

@@ -244,13 +244,19 @@ class ComfyUIClient:
         """
         workflow = _load_workflow(workflow_template_path)
 
-        server_image_name: Optional[str] = None
-        if input_image_path is not None:
-            server_image_name = await self.upload_image(input_image_path)
+        if input_image_path is None:
+            input_image_path = _get_placeholder_input_image()
+            logger.info(
+                "No input image provided; using 1024x1024 placeholder for LoadImage "
+                "(KSampler denoise=1.0 ignores its pixels; only the canvas shape matters)."
+            )
+        server_image_name: Optional[str] = await self.upload_image(input_image_path)
 
-        # Upload extra reference images (if any) and resolve their server-side names.
-        # We pad with the source image so the multi-image workflow's slots are always
-        # filled — easier than dynamically rewriting the JSON to omit nodes.
+        # Upload extra reference images (if any). The caller is now responsible
+        # for choosing the right workflow template — single-image when 0 extras,
+        # multi when ≥1 extra. We no longer pad with the source image, since
+        # that double-counts it (T-shirt appearing in both source and extra
+        # slots is noise that confuses TextEncodeQwenImageEditPlus).
         extra_server_names: list[str] = []
         if extra_images:
             for extra_path in extra_images[:2]:
@@ -258,8 +264,10 @@ class ComfyUIClient:
                     extra_server_names.append(await self.upload_image(extra_path))
                 except Exception as e:
                     logger.warning(f"Failed to upload extra image {extra_path}: {e}")
-        while len(extra_server_names) < 2 and server_image_name:
-            extra_server_names.append(server_image_name)
+        # If multi template was chosen with only 1 extra, fill the 2nd extra
+        # slot with the SAME extra (better than double-using the source).
+        while len(extra_server_names) < 2 and extra_server_names:
+            extra_server_names.append(extra_server_names[0])
 
         subs: Dict[str, Any] = {
             "__PROMPT__": prompt,
@@ -384,6 +392,29 @@ class ComfyUIClient:
 def _load_workflow(path: str | Path) -> Dict[str, Any]:
     with Path(path).open("r", encoding="utf-8") as f:
         return json.load(f)
+
+
+_placeholder_image_path: Optional[str] = None
+
+
+def _get_placeholder_input_image() -> str:
+    """Return path to a 1024x1024 gray PNG, creating it lazily on first call.
+
+    Used as a stand-in for `LoadImage` when the caller has no source image
+    (text-only prompt). The edit workflows use `KSampler denoise=1.0`, so the
+    placeholder's pixels are ignored — only the latent shape (i.e. the output
+    canvas size) matters.
+    """
+    global _placeholder_image_path
+    if _placeholder_image_path and Path(_placeholder_image_path).exists():
+        return _placeholder_image_path
+    from PIL import Image
+    cache_dir = Path.home() / ".cache" / "qwen-image-agent"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    p = cache_dir / "placeholder_1024.png"
+    Image.new("RGB", (1024, 1024), (128, 128, 128)).save(p, format="PNG")
+    _placeholder_image_path = str(p)
+    return _placeholder_image_path
 
 
 def _substitute_workflow(workflow: Dict[str, Any], subs: Dict[str, Any]) -> Dict[str, Any]:

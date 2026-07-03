@@ -34,6 +34,7 @@ from typing import Any, List, Optional
 import gradio as gr
 
 from agent import QwenImageAgent, UserContext
+from agent.core import classify_scenario
 from agent.grounding import VLMNotConfigured
 from agent.state import AgentState, Route
 from config import settings
@@ -246,6 +247,10 @@ async def run_pipeline(
 
         add("🧭 Information-level planning (raising context questions) …")
         await _run(agent.info_planner.plan, state)
+        # Classify scenario right after planning — ContentPlanner + render
+        # routing both depend on it.
+        state.scenario = classify_scenario(user_ctx, state.questions)
+        add(f"🎯 Scenario: {state.scenario.value.replace('_', ' ')}")
         grounding_text = _render_grounding_md(state)
         yield snap()
 
@@ -270,15 +275,16 @@ async def run_pipeline(
         round_states[0]["negative"] = state.generation.negative_prompt
         yield snap()
 
-        # Pick the workflow template based on whether search produced usable refs.
-        extra_refs = state.search.image_paths[:2]
-        workflow_path = (
-            settings.workflow_multi_path
-            if (extra_refs and Path(settings.workflow_multi_path).exists())
-            else settings.workflow_path
-        )
-        add(f"🗂️ Using {'multi-image' if extra_refs else 'single-image'} edit workflow.")
-        input_image = _first_local_ref(refs)
+        # Scenario-branched routing — same logic as QwenImageAgent._route_by_scenario.
+        # We can't call that method directly because it's an instance method
+        # that doesn't depend on instance state, so we re-derive the routing
+        # here from `state` (which has been populated by planners/grounding).
+        workflow_path, input_image, extra_refs = agent._route_by_scenario(state)
+        wf_name = Path(workflow_path).stem
+        src_name = Path(input_image).name if input_image else "(T2I/placeholder)"
+        ext_names = [Path(p).name for p in extra_refs]
+        add(f"🗂️ Workflow: {wf_name} | source: {src_name} | extras: {ext_names}")
+        yield snap()
 
         # ===== PHASE 2: render + feedback loop ============================
         async with agent.comfyui as comfy:
@@ -475,7 +481,7 @@ if __name__ == "__main__":
     Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
     app = build_ui()
     app.queue(default_concurrency_limit=1).launch(
-        server_name=os.getenv("GRADIO_HOST", "127.0.0.1"),
+        server_name=os.getenv("GRADIO_HOST", "0.0.0.0"),
         server_port=int(os.getenv("GRADIO_PORT", "7860")),
         share=os.getenv("GRADIO_SHARE", "").lower() in ("1", "true", "yes"),
     )

@@ -10,6 +10,7 @@ the Information-level Planner:
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -41,8 +42,14 @@ class VLMNotConfigured(RuntimeError):
 
 # How many of the top reranked image results to actually download and pass
 # to the multi-image renderer. ComfyUI's TextEncodeQwenImageEditPlus accepts
-# up to 2 extras (image2, image3; image1 is the source). Keep this ≤ 2.
-MAX_DOWNLOADED_REFS = int(os.getenv("MAX_DOWNLOADED_REFS", "2"))
+# up to 2 extras (image2, image3; image1 is the source). Keep this ≤ 2 —
+# the renderer's role-aware router in core.run() reads `images_by_role`
+# directly; this list is a flat cap for backward-compat callers.
+MAX_DOWNLOADED_REFS = int(os.getenv("MAX_DOWNLOADED_REFS", "4"))
+# How many images to keep PER image_search question (after per-question rerank).
+# 1 gives clean role routing: one subject + one attribute. Set higher only
+# when you want fallback candidates inside a single role.
+MAX_DOWNLOADED_REFS_PER_QUESTION = int(os.getenv("MAX_DOWNLOADED_REFS_PER_QUESTION", "1"))
 REF_DOWNLOAD_TIMEOUT_S = float(os.getenv("REF_DOWNLOAD_TIMEOUT_S", "15"))
 
 
@@ -197,22 +204,38 @@ IMAGE_RERANK_SYSTEM = """\
 You see N candidate images at once, shown in index order 0..N-1. Your job is
 to RANK them by usefulness as a visual reference for the target query.
 
-Scoring criteria (each 0-10):
-  relevance   how directly the image depicts the target subject
-              (10 = exactly the requested item; 0 = unrelated)
-  cleanliness for garment / style references: 10 = clean product shot showing
-              ONLY the item (flat lay, mannequin, studio on neutral bg);
-              lower if a different person's face/body is prominent, or the
-              item is small / busy / cluttered
-  clarity     10 = sharp, high-res, unobstructed; lower for blurry / watermarked
+CRITICAL: Score by whether the image ACTUALLY SHOWS what the target query asks
+about — not by aesthetic quality or "design feel". A polished official artwork
+of an unrelated character is NOT a useful reference for a t-shirt query, even
+if it looks pretty. Be strict about visual content match.
 
-Final score = min(relevance, cleanliness, clarity). Subtract 5 if a non-target
-person's face is prominent (those cause identity bleed when used as edit refs).
+Step 1 — Identify what the query is asking for. Examples:
+  - "design of the Uniqlo Gojo Satoru t-shirt"       → must SHOW a t-shirt with Gojo on it
+  - "appearance of Link in Tears of the Kingdom"     → must SHOW Link (TOTK version)
+  - "Van Gogh's Starry Night"                        → must SHOW the actual painting
+If the query mentions a NAMED ENTITY (character, brand, person, landmark),
+the image must visibly contain that entity. Do not give high scores to images
+that depict a DIFFERENT entity even if they look stylish.
+
+Step 2 — Score each candidate (each 0-10):
+  relevance   10 = image visibly shows the exact named entity / item asked for;
+              5 = related but wrong entity (e.g. Link image when asked for Gojo t-shirt);
+              0 = totally unrelated.
+              STRICT: a polished image of the WRONG character scores ≤ 3.
+  cleanliness 10 = clean product shot / clear solo subject on neutral bg;
+              lower if cluttered, small, or has unrelated people's faces.
+              For garment queries, prefer flat-lay / mannequin / model-in-product-shot.
+              For character queries, prefer official art or clean solo render.
+  clarity     10 = sharp, high-res, unobstructed; lower for blurry / watermarked.
+
+Final score = min(relevance, cleanliness, clarity). HARD RULE: if relevance ≤ 3,
+final score caps at 3 regardless of cleanliness/clarity (a clean image of the
+wrong thing is still the wrong thing).
 
 Return JSON:
 {
   "ranking": [
-    {"index": 0, "score": <int 0-10>, "reason": "<short str>"},
+    {"index": 0, "score": <int 0-10>, "reason": "<short str — mention if the image shows the named entity or NOT>"},
     {"index": 1, "score": <int 0-10>, "reason": "<short str>"},
     ... one entry per candidate, ordered by score descending ...
   ]
@@ -261,16 +284,17 @@ class SearchGrounding:
             except Exception as e:
                 logger.warning(f"web search grounding failed on {q.question!r}: {e}")
 
-        # Image search: pool candidates across ALL questions + queries, then
-        # run ONE comparative rerank. This way the VLM sees all candidates at
-        # once and picks the most relevant (better than per-question top-1
-        # which can lose good candidates that came back from a sibling query).
-        all_urls: List[str] = []
-        seen_url: set[str] = set()
-        # Also track which question each url came from, for the rerank prompt.
-        target_questions: List[str] = []
+        # Image search: rerank PER QUESTION so role information survives.
+        # Each image_search question produces its own best image; we then
+        # expose them via images_by_question / images_by_role for the
+        # scenario-aware router in core.run(). Pooling all questions into
+        # one global rerank (the old behaviour) loses role info — top-2
+        # might both be the subject, leaving no attribute slot filled.
+        seen_url: set[str] = set()  # global dedup across questions
+        cap_per_question = MAX_DOWNLOADED_REFS_PER_QUESTION * 3 + 3
         for q in img_qs:
             try:
+                urls_for_q: List[str] = []
                 queries = self._extract_keywords(q.question)
                 for query in queries:
                     candidates = self.backend.images(query)
@@ -281,29 +305,41 @@ class SearchGrounding:
                         if not u or u in seen_url:
                             continue
                         seen_url.add(u)
-                        all_urls.append(u)
-                        target_questions.append(q.question)
+                        urls_for_q.append(u)
+                if not urls_for_q:
+                    continue
+                local_by_url = self._download_candidates(urls_for_q[:cap_per_question])
+                if not local_by_url:
+                    continue
+                selected = self._rerank(q.question, local_by_url)
+                if not selected:
+                    continue
+                # Keep the top-N per question (default 1).
+                keep = selected[:MAX_DOWNLOADED_REFS_PER_QUESTION]
+                for u in keep:
+                    if u not in local_by_url:
+                        continue
+                    local_path = local_by_url[u]
+                    ctx.image_refs.append(u)
+                    ctx.images_by_question[q.question] = local_path
+                    if q.image_role.value != "none":
+                        ctx.images_by_role[q.image_role.value] = local_path
+                    # Append to the flat list too, in role-priority order
+                    # (subject first, attribute next) — caller fills this
+                    # in chronological order, then core.run reorders.
+                    ctx.image_paths.append(local_path)
             except Exception as e:
                 logger.warning(f"image search failed for {q.question!r}: {e}")
 
-        if all_urls:
-            # Download up to 2x what we'll send to the VLM (cap on cost).
-            cap = MAX_DOWNLOADED_REFS * 3 + 3
-            local_by_url = self._download_candidates(all_urls[:cap])
-            if local_by_url:
-                # One merged question summary for the rerank — if multiple
-                # questions contributed, the rerank prompt uses the first one
-                # (they're all asking roughly the same thing in different
-                # words, since they came from the same information-planning
-                # step).
-                primary_question = target_questions[0] if target_questions else ""
-                selected = self._rerank(primary_question, local_by_url)
-                ctx.image_refs.extend(selected)
-                ctx.image_paths.extend(
-                    local_by_url[u] for u in selected if u in local_by_url
-                )
+        # Reorder the flat list: subjects first, then attributes, then untagged.
+        def _sort_key(p: str) -> int:
+            for role, path in ctx.images_by_role.items():
+                if path == p:
+                    return 0 if role == "subject" else (1 if role == "attribute" else 2)
+            return 3
+        ctx.image_paths.sort(key=_sort_key)
 
-        # Keep at most MAX_DOWNLOADED_REFS for the multi-image renderer.
+        # Hard cap the total at MAX_DOWNLOADED_REFS for renderer safety.
         ctx.image_paths = ctx.image_paths[:MAX_DOWNLOADED_REFS]
 
         state.search = ctx
@@ -311,12 +347,15 @@ class SearchGrounding:
             action="grounding.search",
             description=(
                 f"{len(web_qs)} web queries, {len(img_qs)} image queries, "
-                f"{len(ctx.image_paths)} refs selected"
+                f"{len(ctx.image_paths)} refs selected "
+                f"(roles: {dict(ctx.images_by_role)})"
             ),
             outputs={
                 "web_summaries": ctx.web_summaries,
                 "image_refs": ctx.image_refs,
                 "image_paths": ctx.image_paths,
+                "images_by_role": ctx.images_by_role,
+                "images_by_question": ctx.images_by_question,
             },
         )
         return ctx
@@ -338,13 +377,18 @@ class SearchGrounding:
         # ssl module). Direct works for Bing thumbnail CDN and most hosts
         # that aren't GFW-blocked.
         proxy = None
-        for idx, url in enumerate(urls):
+        for url in urls:
             ext = ".jpg"
             for candidate in (".jpg", ".jpeg", ".png", ".webp"):
                 if candidate in url.lower():
                     ext = candidate
                     break
-            dest = out_dir / f"ref_{idx:02d}{ext}"
+            # Hash-based filename: each URL gets a unique stable path. Earlier
+            # versions used enumerate(idx) which collided across questions and
+            # silently overwrote earlier downloads — the renderer would then
+            # see the same file in both subject and attribute slots.
+            url_hash = hashlib.blake2b(url.encode("utf-8"), digest_size=8).hexdigest()
+            dest = out_dir / f"ref_{url_hash}{ext}"
             if _download_image(url, dest, proxy=proxy):
                 local_by_url[url] = str(dest)
                 logger.info(f"Downloaded candidate {len(local_by_url)}: {url[:80]} -> {dest}")

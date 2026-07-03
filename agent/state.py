@@ -21,6 +21,42 @@ class Route(str, Enum):
     NONE = "none"           # nothing missing
 
 
+class Scenario(str, Enum):
+    """What kind of task the user is asking for.
+
+    Determined after Information-level planning by `classify_scenario`
+    in agent.core. Drives workflow selection, image routing, and which
+    content-planning path fires.
+
+    TEXT_TO_IMAGE         user gave only text, no specific named visual entities
+                          requiring search → generate from scratch.
+    EDIT_WITH_USER_IMAGE  user gave prompt + image(s) → edit the user's image;
+                          the agent may still search the web for material.
+    SMART_TEXT_TO_EDIT    user gave only text, but the prompt references specific
+                          named entities (characters, branded products) that the
+                          renderer cannot draw from text alone → agent must
+                          search for them, then perform a 1-image or 2-image edit.
+    """
+    TEXT_TO_IMAGE = "text_to_image"
+    EDIT_WITH_USER_IMAGE = "edit_with_user_image"
+    SMART_TEXT_TO_EDIT = "smart_text_to_edit"
+
+
+class ImageRole(str, Enum):
+    """Role of an image_search question's reference image in the edit.
+
+    SUBJECT   the primary character/object being drawn or edited — fills
+              LoadImage node 5 (the source canvas).
+    ATTRIBUTE a reference attribute to apply TO the subject (outfit, hairstyle,
+              background, art style, object-to-add) — fills __EXTRA_IMAGE_N__.
+    NONE      non-image_search questions, or image_search questions whose
+              role is ambiguous.
+    """
+    SUBJECT = "subject"
+    ATTRIBUTE = "attribute"
+    NONE = "none"
+
+
 @dataclass
 class UserContext:
     """The raw user request — what the paper calls c_u."""
@@ -40,6 +76,10 @@ class ContextQuestion:
     question: str
     route: Route
     rationale: str = ""
+    # Only meaningful when route == IMAGE_SEARCH. Set by InformationPlanner
+    # via LLM. SUBJECT → fills the source canvas (LoadImage node 5);
+    # ATTRIBUTE → fills an __EXTRA_IMAGE_N__ slot.
+    image_role: ImageRole = ImageRole.NONE
 
 
 @dataclass
@@ -59,7 +99,18 @@ class SearchContext:
     # generation. Empty when no image search ran, when VLM rerank rejected all
     # candidates, or when downloads failed. The renderer checks this list to
     # decide between the single-image and multi-image workflow templates.
+    #
+    # Order: subject first (if any), then attribute(s). For ST2E scenarios
+    # the renderer reads `images_by_role` directly to route each image to
+    # the right LoadImage slot.
     image_paths: List[str] = field(default_factory=list)
+    # Per-question best image path, keyed by the originating ContextQuestion.
+    # Populated by SearchGrounding.ground() during per-question rerank.
+    images_by_question: Dict[str, str] = field(default_factory=dict)
+    # Role-keyed map: {"subject": path, "attribute": path}. Drives ST2E routing
+    # in core.run(). When a question has image_role=NONE it falls back to
+    # appearing only in image_paths, not here.
+    images_by_role: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -132,6 +183,10 @@ class AgentState:
     """Convenience container carrying the live state across modules."""
     user_context: UserContext
     questions: List[ContextQuestion] = field(default_factory=list)
+    # Set by `classify_scenario` in core.run() right after InformationPlanner
+    # finishes. Read by ContentPlanner.assemble() and the render-router in
+    # core.run() to pick the workflow + image routing.
+    scenario: Optional[Scenario] = None
     reason: ReasonContext = field(default_factory=ReasonContext)
     search: SearchContext = field(default_factory=SearchContext)
     memory: MemoryContext = field(default_factory=MemoryContext)

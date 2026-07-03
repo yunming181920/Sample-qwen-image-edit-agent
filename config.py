@@ -45,6 +45,15 @@ class Settings:
         "WORKFLOW_MULTI_PATH",
         os.path.join(os.path.dirname(__file__), "workflows", "qwen_image_edit_multi.json"),
     ))
+    # Text-to-image workflow (no LoadImage) — used by the TEXT_TO_IMAGE
+    # scenario. Uses ComfyUI's EmptyImage node to provide a 1024x1024 black
+    # canvas; KSampler's denoise=1.0 ignores its pixels. Falls back to
+    # `workflow_path` (with the placeholder helper) if the file is missing
+    # or the model rejects empty inputs.
+    workflow_t2i_path: str = field(default_factory=lambda: os.getenv(
+        "WORKFLOW_T2I_PATH",
+        os.path.join(os.path.dirname(__file__), "workflows", "qwen_image_t2i.json"),
+    ))
     # Qwen3.5 inference workflows (text + vision). Substituted by QwenClient
     # and run through ComfyUI's HTTP API; both terminate in ShowText|pysssss.
     qwen35_text_workflow_path: str = field(default_factory=lambda: os.getenv(
