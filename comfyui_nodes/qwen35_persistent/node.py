@@ -1,8 +1,12 @@
-"""Qwen35Persistent — ComfyUI node exposing the persistent llama-server.
+"""Qwen35Persistent — ComfyUI node forwarding to the agent-owned llama-server.
 
-First call starts the subprocess (~30-60s model load); subsequent calls reuse
-the loaded model (~3s each). Text-only when `image` is None; multimodal when
-an IMAGE is wired in.
+The llama-server subprocess is no longer spawned by ComfyUI; the agent
+process owns it (see agent/vlm_server.py). This node just forwards the
+call over HTTP to whatever's running at QWEN35_HOST:QWEN35_PORT. If the
+server isn't up, the HTTP request fails with a clear connection error
+telling the caller to start it via VLMServer.ensure_running().
+
+Text-only when `image` is None; multimodal when an IMAGE is wired in.
 
 Two ways to drive the node:
 
@@ -20,13 +24,13 @@ import json
 import logging
 from typing import Any, Optional
 
-from .server import PersistentServer
+from .server import Qwen35HTTPClient
 
 log = logging.getLogger("qwen35_persistent")
 
 
 class Qwen35Persistent:
-    """Qwen3.5 inference via a persistent llama-server subprocess."""
+    """Qwen3.5 inference via the agent-owned llama-server (HTTP forward only)."""
 
     @classmethod
     def INPUT_TYPES(cls) -> dict:
@@ -75,7 +79,7 @@ class Qwen35Persistent:
         image: Optional[Any] = None,
         messages_json: str = "",
     ) -> tuple:
-        server = PersistentServer.instance()
+        server = Qwen35HTTPClient.instance()
         images: list = []
         if image is not None:
             # ComfyUI IMAGE tensors can be batched [N,H,W,C]. A batch is the

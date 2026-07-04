@@ -574,7 +574,13 @@ class FeedbackGrounding:
         self.llm = llm
         self.max_rounds = max_rounds or settings.max_feedback_rounds
 
-    def build_checklist(self, prompt: str) -> List[str]:
+    def build_checklist(self, prompt: str) -> tuple[List[str], str]:
+        """Return (checklist_items, error_message).
+
+        error_message is empty on success; on failure it carries the
+        underlying exception so the caller can surface it in the UI
+        instead of a generic "no checklist produced".
+        """
         try:
             data = self.llm.chat_json(
                 system=CHECKLIST_SYSTEM,
@@ -582,10 +588,11 @@ class FeedbackGrounding:
                 temperature=0.0,
                 max_tokens=400,
             )
-            return list(data.get("checklist") or [])
+            return list(data.get("checklist") or []), ""
         except Exception as e:
-            logger.warning(f"checklist build failed ({e})")
-            return []
+            msg = f"checklist build failed: {e}"
+            logger.warning(msg)
+            return [], msg
 
     def evaluate(
         self,
@@ -596,9 +603,12 @@ class FeedbackGrounding:
         if not self.vlm.enabled:
             raise VLMNotConfigured("Feedback grounding requires VLM")
 
-        checklist = self.build_checklist(prompt)
+        checklist, err = self.build_checklist(prompt)
         if not checklist:
-            return FeedbackContext(round_index=round_index, summary="no checklist produced")
+            return FeedbackContext(
+                round_index=round_index,
+                summary=f"no checklist produced ({err})" if err else "no checklist produced",
+            )
 
         try:
             data = self.vlm.chat_json_sync(

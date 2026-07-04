@@ -18,9 +18,10 @@ Total setup time: ~30 minutes (mostly model downloads). First agent run: ~3 minu
 
 | Component | Why | Notes |
 |---|---|---|
-| GPU with ≥ 16 GB VRAM | Host Qwen3.5-9B + Qwen-Image-Edit FP8 simultaneously | 8 GB works if you drop to Qwen3.5-4B |
-| ComfyUI running locally | Single backend for LLM/VLM + image gen | Tested on ROCm 7.2 / CUDA 12.x |
-| `llama-server` binary | Spawned by the custom node for Qwen3.5 inference | Build from llama.cpp source |
+| GPU with ≥ 16 GB VRAM | Qwen-Image-Edit FP8 lives here | The LLM runs on CPU by default, so the GPU is dedicated to image gen |
+| ComfyUI running locally | Image generation backend + HTTP forwarder to llama-server | Tested on ROCm 7.2 / CUDA 12.x |
+| `llama-server` binary | Spawned by the **agent process** for Qwen3.5 inference (CPU mode default) | Build from llama.cpp source |
+| ≥ 8-core CPU + 32 GB RAM | CPU inference for Qwen3.5-9B Q4_K_M | Slower than GPU but coexists peacefully with diffusion model |
 | ~30 GB disk for models | Qwen3.5 GGUF + mmproj + Qwen-Image-Edit FP8 + VAE + TE + LoRA | See §3 for exact files |
 | Python ≥ 3.10 | For the agent code | 3.13 tested |
 
@@ -67,13 +68,13 @@ Sources:
 - **Lightning 4-step LoRA**: community upload `Qwen-Image-Edit-2511-Lightning-4steps`
 - **Qwen3.5-9B GGUF + mmproj**: `Qwen/Qwen3.5-9B-GGUF` (pick Q4_K_M for 16 GB GPUs; Q8_0 for 24 GB+)
 
-If you have less than 16 GB VRAM, swap to **Qwen3.5-4B GGUF** (~3 GB at Q4) — the persistent subprocess will use 3 GB instead of 6, leaving more room for the image model.
+If you have less than 16 GB VRAM, swap to **Qwen3.5-4B GGUF** (~3 GB at Q4) — the agent-owned subprocess will use 3 GB instead of 6.
 
 ---
 
 ## 4. Build `llama-server`
 
-The custom node spawns `llama-server` (the persistent-server variant of llama.cpp) as a subprocess to serve Qwen3.5 over OpenAI-compatible HTTP.
+The agent process spawns `llama-server` (the persistent-server variant of llama.cpp) as a subprocess to serve Qwen3.5 over OpenAI-compatible HTTP. The agent owns the lifecycle: every `QwenClient.chat*()` call does `ensure_running() → call → stop()` by default, so VRAM is freed for Qwen-Image-Edit between calls. ComfyUI is just an HTTP forwarder — it doesn't spawn or manage `llama-server` anymore.
 
 ```bash
 git clone https://github.com/ggerov/llama.cpp
@@ -113,9 +114,16 @@ QWEN35_MODEL=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_
 QWEN35_MMPROJ=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/mmproj-BF16.gguf
 QWEN35_HOST=127.0.0.1
 QWEN35_PORT=8082
-QWEN35_NGL=99
+# 0 = run LLM on CPU (default; no VRAM contention with image gen).
+# Set to 99 to put layers on GPU; then also enable the offload flags below.
+QWEN35_NGL=0
 QWEN35_CTX=8192
 QWEN35_START_TIMEOUT=180
+QWEN35_IDLE_TIMEOUT=0   # 0 = never auto-kill in CPU mode
+
+# Only consulted when QWEN35_NGL>0 (GPU mode). In CPU mode these are no-ops.
+QWEN35_OFFLOAD_AFTER_CALL=0
+QWEN35_FREE_COMFYUI_BEFORE_CALL=0
 
 # Sampling defaults (passed to every Qwen3.5 call)
 LLM_MAX_TOKENS=1024
@@ -152,7 +160,7 @@ ln -s $(pwd)/comfyui_nodes/qwen35_persistent \
 
 ## 7. Start ComfyUI
 
-ComfyUI must be started **from this project directory** so the custom node can read `.env` via `python-dotenv` (it needs the `QWEN35_*` variables in its process environment).
+ComfyUI must be started **from this project directory** so `python-dotenv` loads `.env` — it only needs `QWEN35_HOST` / `QWEN35_PORT` (to know where `llama-server` lives), but sourcing `.env` here keeps both processes consistent.
 
 ```bash
 cd /home/USER/github/qwen-image-agent
@@ -176,28 +184,24 @@ You should see JSON with `"Qwen35Persistent": {"input": {"required": {...}}`. If
 
 ## 8. First run (smoke test)
 
-Verify the Qwen35Persistent node works end-to-end with a single text inference call:
+The agent process owns `llama-server`, so smoke tests must go through `QwenClient` (which calls `VLMServer.ensure_running()` before the call and `after_call()` after). Calling `ComfyUIClient` directly will fail because no one spawned `llama-server`.
 
 ```bash
 cd /home/USER/github/qwen-image-agent
+set -a && source .env && set +a   # the agent reads QWEN35_* to spawn llama-server
 python -c "
 import asyncio
 from agent.comfyui_client import ComfyUIClient
-from config import settings
+from agent.qwen_client import QwenClient
 
 async def main():
     async with ComfyUIClient() as comfy:
-        text = await comfy.run_text_workflow(
-            workflow_template_path=settings.qwen35_text_workflow_path,
-            substitutions={
-                '__SYSTEM__': 'Reply in one short sentence.',
-                '__USER__': 'Say hi and tell me what 2+2 equals.',
-                '__MAX_TOKENS__': '120',
-                '__TEMPERATURE__': '0.300',
-                '__TOP_P__': '0.800',
-                '__TOP_K__': '20',
-                '__REPEAT_PENALTY__': '1.000',
-            },
+        q = QwenClient(comfyui=comfy)
+        text = q.chat(
+            system='Reply in one short sentence.',
+            user='Say hi and tell me what 2+2 equals.',
+            temperature=0.3,
+            max_tokens=120,
         )
         print(text)
 
@@ -205,9 +209,9 @@ asyncio.run(main())
 "
 ```
 
-**Expected**: First call takes ~30-60 s (cold llama-server startup + GGUF load). Output is something like `你好！2+2 等于 4。`. Subsequent calls should be 2-3 s.
+**Expected**: ~30-60 s on first call (cold llama-server startup + GGUF load + KSampler cold cache). Output is something like `你好！2+2 等于 4。`. With the default `QWEN35_OFFLOAD_AFTER_CALL=1`, every call pays this cold-start tax — the subprocess is killed at the end of each call to free VRAM.
 
-If you see `ConnectionError` or 400 `Value 20 smaller than min of 64: max_tokens`, fix the substitution value (the node enforces `max_tokens >= 64`).
+If you see `RuntimeError: llama-server not reachable at http://127.0.0.1:8082 (agent must spawn it via VLMServer.ensure_running())`, the agent failed to spawn the subprocess. Check `/tmp/qwen35-llama-server.log`.
 
 ### Multi-turn smoke test
 
@@ -216,6 +220,7 @@ The Qwen3.5 backend also supports **multi-turn** chat — pass a full OpenAI-sty
 
 ```bash
 cd /home/USER/github/qwen-image-agent
+set -a && source .env && set +a
 python -c "
 import asyncio
 from agent.comfyui_client import ComfyUIClient
@@ -366,6 +371,8 @@ All in `.env` (override per-run by exporting to shell first):
 | `MAX_DOWNLOADED_REFS` | 2 | How many top-ranked refs to pass to the multi-image edit workflow |
 | `RERANK_BATCH` | 5 | Max candidates per comparative VLM call |
 | `LLM_TEMPERATURE` | 0.7 | Default sampling temp for Qwen3.5 calls |
+| `QWEN35_OFFLOAD_AFTER_CALL` | 1 | Kill `llama-server` after every chat() call to free VRAM for image gen. 0 = keep weights resident. |
+| `QWEN35_IDLE_TIMEOUT` | 30 | When offload is off, auto-kill `llama-server` after N idle seconds. 0 = never. |
 
 ---
 
@@ -391,9 +398,9 @@ Common cause: missing `httpx` in ComfyUI's venv. Fix:
 
 Stale `httpx.AsyncClient` cached across event loops. Should not happen after `comfyui_client.py:http` was patched to recreate on loop change. If it does, file a bug with the traceback.
 
-### `ConnectionError: llama-server is not running`
+### `RuntimeError: llama-server not reachable at http://127.0.0.1:8082`
 
-The persistent subprocess failed to start. Check:
+The agent-owned `llama-server` subprocess either failed to start or was killed. Check:
 
 ```bash
 cat /tmp/qwen35-llama-server.log
@@ -402,7 +409,8 @@ cat /tmp/qwen35-llama-server.log
 Common causes:
 - Wrong model path in `.env` (`QWEN35_MODEL` doesn't exist)
 - Wrong binary (`QWEN35_LLBIN` not built with ROCm/CUDA support)
-- Port 8082 already in use by another process — change `QWEN35_PORT` and restart ComfyUI
+- Port 8082 already in use by another process — change `QWEN35_PORT` (and update both processes)
+- You bypassed `QwenClient` and called `ComfyUIClient` directly — the Qwen35Persistent node is now an HTTP forwarder, not a spawner. Always go through `QwenClient` so `VLMServer` can manage the subprocess.
 
 ### `Value <X> smaller than min of 64: max_tokens` (HTTP 400)
 
@@ -416,15 +424,14 @@ A planner/grounding call set `max_tokens` below the node's minimum. All call sit
 
 ### OOM during image gen
 
-llama-server holds ~6 GB for Qwen3.5-9B. Qwen-Image-Edit FP8 needs ~14 GB working set. On 16 GB GPUs, ComfyUI's lowvram mode handles this by offloading to CPU — slow (~130 s per render) but works.
+The default `QWEN35_OFFLOAD_AFTER_CALL=1` already kills `llama-server` between calls so VRAM is freed for image gen. If you still see OOM:
+- Check no other process holds VRAM (`rocm-smi` / `nvidia-smi`)
+- Switch to Qwen3.5-4B GGUF (~3 GB)
+- If you set `QWEN35_OFFLOAD_AFTER_CALL=0`, the idle timer (`QWEN35_IDLE_TIMEOUT=30`) is your backstop — lower it if image gen overlaps with the resident LLM.
 
-To speed up:
-- Switch to Qwen3.5-4B GGUF (~3 GB) → frees 3 GB → less lowvram thrashing → ~30 s per render
-- Or stop the llama-server subprocess before image gen (defeats the persistent design, but possible via the `/health` and signal mechanisms)
+### Every LLM call takes > 30 s
 
-### First LLM call takes > 60 s
-
-Cold model load. The GGUF file is ~6 GB; disk cache misses are slow. After the first call, expect 2-3 s per LLM call. If the first call consistently exceeds `QWEN35_START_TIMEOUT`, raise it in `.env`.
+This is the cold-start cost of `QWEN35_OFFLOAD_AFTER_CALL=1` — `llama-server` is killed after each call, so every call pays the GGUF load. If your workflow clusters many LLM calls together, set `QWEN35_OFFLOAD_AFTER_CALL=0` to keep weights resident and rely on the idle timer instead.
 
 ### Generated image has identity bleed (hair/face changed when only clothes should change)
 
@@ -441,14 +448,15 @@ qwen-image-agent/
 ├── comfyui_nodes/
 │   └── qwen35_persistent/      # symlink into ComfyUI/custom_nodes/
 │       ├── __init__.py         # NODE_CLASS_MAPPINGS
-│       ├── server.py           # PersistentServer (llama-server subprocess)
+│       ├── server.py           # Qwen35HTTPClient (pure HTTP forwarder)
 │       ├── node.py             # Qwen35Persistent ComfyUI node
 │       └── README.md
 ├── agent/
 │   ├── core.py                 # QwenImageAgent orchestrator
 │   ├── planner.py              # Information / Content / Generation planning
 │   ├── grounding.py            # Reason / Search / Memory / Feedback grounding
-│   ├── qwen_client.py          # Qwen3.5 (text + vision) via ComfyUI HTTP
+│   ├── qwen_client.py          # Qwen3.5 (text + vision) via ComfyUI HTTP; wraps each call with VLMServer lifecycle
+│   ├── vlm_server.py           # VLMServer: agent-owned llama-server subprocess + offload-on-call
 │   ├── comfyui_client.py       # ComfyUI HTTP client
 │   ├── web_search.py           # DDG (optional) + Bing image search
 │   ├── memory_store.py         # Per-user JSON memory
@@ -501,9 +509,10 @@ If something breaks, the trajectory dump (`--trajectory` flag) + agent log (`-v`
 
 | 组件 | 用途 | 说明 |
 |---|---|---|
-| 显存 ≥ 16 GB 的 GPU | 同时承载 Qwen3.5-9B 与 Qwen-Image-Edit FP8 | 8 GB 也可，但需降级为 Qwen3.5-4B |
-| 本地运行的 ComfyUI | 作为 LLM/VLM 与图像生成的统一后端 | 已在 ROCm 7.2 / CUDA 12.x 上测试 |
-| `llama-server` 二进制文件 | 由自定义节点拉起，用于 Qwen3.5 推理 | 需从 llama.cpp 源码编译 |
+| 显存 ≥ 16 GB 的 GPU | 跑 Qwen-Image-Edit FP8 | LLM 默认在 CPU 上跑，GPU 专门留给图像生成 |
+| 本地运行的 ComfyUI | 图像生成后端 + 到 llama-server 的 HTTP 转发层 | 已在 ROCm 7.2 / CUDA 12.x 上测试 |
+| `llama-server` 二进制文件 | 由 **agent 进程**拉起，跑 Qwen3.5 推理（默认 CPU 模式） | 需从 llama.cpp 源码编译 |
+| ≥ 8 核 CPU + 32 GB 内存 | 跑 Qwen3.5-9B Q4_K_M 的 CPU 推理 | 比 GPU 慢，但与 diffusion 模型和平共处 |
 | 约 30 GB 磁盘用于模型 | Qwen3.5 GGUF + mmproj + Qwen-Image-Edit FP8 + VAE + TE + LoRA | 具体文件见第 3 节 |
 | Python ≥ 3.10 | 运行智能体代码 | 已测试 3.13 |
 
@@ -550,13 +559,13 @@ models/
 - **Lightning 4 步 LoRA**：社区上传的 `Qwen-Image-Edit-2511-Lightning-4steps`
 - **Qwen3.5-9B GGUF + mmproj**：`Qwen/Qwen3.5-9B-GGUF`（16 GB 显卡选 Q4_K_M；24 GB 以上可选 Q8_0）
 
-如果你的显存不足 16 GB，可换成 **Qwen3.5-4B GGUF**（Q4 约 3 GB）—— 常驻子进程将占用 3 GB 而非 6 GB，给图像模型腾出更多空间。
+如果你的显存不足 16 GB，可换成 **Qwen3.5-4B GGUF**（Q4 约 3 GB）—— agent 拉起的子进程将占用 3 GB 而非 6 GB。
 
 ---
 
 ## 4. 编译 `llama-server`
 
-自定义节点会把 `llama-server`（llama.cpp 的常驻服务版）作为子进程拉起，以 OpenAI 兼容的 HTTP 协议提供 Qwen3.5 服务。
+Agent 进程会把 `llama-server`（llama.cpp 的常驻服务版）作为子进程拉起，以 OpenAI 兼容的 HTTP 协议提供 Qwen3.5 服务。生命周期完全由 agent 管理：每次 `QwenClient.chat*()` 调用默认走 `ensure_running() → call → stop()`，调用之间把 VRAM 让给 Qwen-Image-Edit。ComfyUI 现在只是 HTTP 转发层，不再 spawn / 管理 `llama-server`。
 
 ```bash
 git clone https://github.com/ggerov/llama.cpp
@@ -596,9 +605,16 @@ QWEN35_MODEL=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_
 QWEN35_MMPROJ=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/mmproj-BF16.gguf
 QWEN35_HOST=127.0.0.1
 QWEN35_PORT=8082
-QWEN35_NGL=99
+# 0 = LLM 在 CPU 上跑（默认；不与图像生成抢 VRAM）。
+# 设成 99 把 layer 放到 GPU，并打开下面的 offload 开关。
+QWEN35_NGL=0
 QWEN35_CTX=8192
 QWEN35_START_TIMEOUT=180
+QWEN35_IDLE_TIMEOUT=0   # 0 = CPU 模式下永不自动 kill
+
+# 仅在 QWEN35_NGL>0（GPU 模式）时生效。CPU 模式下是 no-op。
+QWEN35_OFFLOAD_AFTER_CALL=0
+QWEN35_FREE_COMFYUI_BEFORE_CALL=0
 
 # 采样默认值（会传给每一次 Qwen3.5 调用）
 LLM_MAX_TOKENS=1024
@@ -635,7 +651,7 @@ ln -s $(pwd)/comfyui_nodes/qwen35_persistent \
 
 ## 7. 启动 ComfyUI
 
-ComfyUI 必须**从本项目目录启动**，这样自定义节点才能通过 `python-dotenv` 读取 `.env`（它需要进程环境里存在 `QWEN35_*` 变量）。
+ComfyUI 必须**从本项目目录启动**，这样 `python-dotenv` 才能加载 `.env` —— 它只需要 `QWEN35_HOST` / `QWEN35_PORT`（用于知道 `llama-server` 在哪），但在这里 source `.env` 能让两个进程看到一致的值。
 
 ```bash
 cd /home/USER/github/qwen-image-agent
@@ -659,28 +675,24 @@ curl -s http://127.0.0.1:8188/object_info/Qwen35Persistent | head -c 200
 
 ## 8. 首次运行（冒烟测试）
 
-用一次单条文本推理调用，端到端验证 Qwen35Persistent 节点是否工作：
+`llama-server` 由 agent 进程拥有，所以冒烟测试必须走 `QwenClient`（它会在调用前 `VLMServer.ensure_running()`，调用后 `after_call()`）。直接调 `ComfyUIClient` 会失败，因为没人 spawn `llama-server`。
 
 ```bash
 cd /home/USER/github/qwen-image-agent
+set -a && source .env && set +a   # agent 进程读取 QWEN35_* 来 spawn llama-server
 python -c "
 import asyncio
 from agent.comfyui_client import ComfyUIClient
-from config import settings
+from agent.qwen_client import QwenClient
 
 async def main():
     async with ComfyUIClient() as comfy:
-        text = await comfy.run_text_workflow(
-            workflow_template_path=settings.qwen35_text_workflow_path,
-            substitutions={
-                '__SYSTEM__': 'Reply in one short sentence.',
-                '__USER__': 'Say hi and tell me what 2+2 equals.',
-                '__MAX_TOKENS__': '120',
-                '__TEMPERATURE__': '0.300',
-                '__TOP_P__': '0.800',
-                '__TOP_K__': '20',
-                '__REPEAT_PENALTY__': '1.000',
-            },
+        q = QwenClient(comfyui=comfy)
+        text = q.chat(
+            system='Reply in one short sentence.',
+            user='Say hi and tell me what 2+2 equals.',
+            temperature=0.3,
+            max_tokens=120,
         )
         print(text)
 
@@ -688,9 +700,9 @@ asyncio.run(main())
 "
 ```
 
-**预期结果**：首次调用约需 30–60 秒（llama-server 冷启动 + 加载 GGUF）。输出形如 `你好！2+2 等于 4。`。之后的调用应在 2–3 秒内完成。
+**预期结果**：约 30–60 秒（llama-server 冷启动 + 加载 GGUF + KSampler 冷缓存）。输出形如 `你好！2+2 等于 4。`。默认 `QWEN35_OFFLOAD_AFTER_CALL=1` 下，**每次调用都要承受这个冷启动** —— 子进程会在每次调用结束时被杀掉以释放 VRAM。
 
-如果出现 `ConnectionError`，或 400 错误 `Value 20 smaller than min of 64: max_tokens`，请修正替换值（节点强制要求 `max_tokens >= 64`）。
+如果出现 `RuntimeError: llama-server not reachable at http://127.0.0.1:8082 (agent must spawn it via VLMServer.ensure_running())`，说明 agent 启动子进程失败。查看 `/tmp/qwen35-llama-server.log`。
 
 ### 多轮冒烟测试
 
@@ -698,6 +710,7 @@ Qwen3.5 后端同时支持 **多轮**对话 —— 直接传一个完整的 Open
 
 ```bash
 cd /home/USER/github/qwen-image-agent
+set -a && source .env && set +a
 python -c "
 import asyncio
 from agent.comfyui_client import ComfyUIClient
@@ -837,6 +850,8 @@ outputs/qwen_edit_00001_.png         # 单图编辑（当无参考图时）
 | `MAX_DOWNLOADED_REFS` | 2 | 传入多图编辑工作流的、排名最高的参考图数量 |
 | `RERANK_BATCH` | 5 | 每次对比式 VLM 调用的最大候选数 |
 | `LLM_TEMPERATURE` | 0.7 | Qwen3.5 调用的默认采样温度 |
+| `QWEN35_OFFLOAD_AFTER_CALL` | 1 | 每次 chat() 后杀掉 llama-server，把 VRAM 让给图像生成。0 = 保留权重常驻。 |
+| `QWEN35_IDLE_TIMEOUT` | 30 | offload 关闭时，空闲 N 秒后自动杀掉 llama-server。0 = 永不。 |
 
 ---
 
@@ -862,9 +877,9 @@ tail -200 /home/USER/github/qwen-image-agent/logs/comfyui.log | grep -A5 qwen35
 
 跨事件循环复用了陈旧的 `httpx.AsyncClient`。在 `comfyui_client.py:http` 打补丁为「检测到循环变化即重建」后不应再出现。若仍出现，请附上 traceback 提交 issue。
 
-### `ConnectionError: llama-server is not running`
+### `RuntimeError: llama-server not reachable at http://127.0.0.1:8082`
 
-常驻子进程启动失败。检查：
+agent 拥有的 `llama-server` 子进程启动失败 / 已被杀。检查：
 
 ```bash
 cat /tmp/qwen35-llama-server.log
@@ -873,7 +888,8 @@ cat /tmp/qwen35-llama-server.log
 常见原因：
 - `.env` 中模型路径错误（`QWEN35_MODEL` 不存在）
 - 二进制不对（`QWEN35_LLBIN` 未用 ROCm/CUDA 编译）
-- 8082 端口已被其他进程占用 —— 更改 `QWEN35_PORT` 后重启 ComfyUI
+- 8082 端口已被其他进程占用 —— 更改 `QWEN35_PORT`（两个进程都要更新）
+- 你绕过了 `QwenClient` 直接调 `ComfyUIClient` —— Qwen35Persistent 节点现在是 HTTP 转发层，不再 spawn。永远走 `QwenClient`，让 `VLMServer` 来管子进程。
 
 ### `Value <X> smaller than min of 64: max_tokens`（HTTP 400）
 
@@ -887,15 +903,14 @@ cat /tmp/qwen35-llama-server.log
 
 ### 图像生成时 OOM
 
-llama-server 为 Qwen3.5-9B 占用约 6 GB。Qwen-Image-Edit FP8 需要约 14 GB 工作集。在 16 GB 显卡上，ComfyUI 的 lowvram 模式会卸载到 CPU 来应对 —— 慢（每张约 130 秒），但可用。
+默认 `QWEN35_OFFLOAD_AFTER_CALL=1` 已经在每次调用之间杀掉 llama-server，把 VRAM 让给图像生成。如果仍然 OOM：
+- 检查是否有其他进程占用 VRAM（`rocm-smi` / `nvidia-smi`）
+- 换用 Qwen3.5-4B GGUF（约 3 GB）
+- 如果你设了 `QWEN35_OFFLOAD_AFTER_CALL=0`，空闲计时器（`QWEN35_IDLE_TIMEOUT=30`）是兜底 —— 把它调短以避免和图像生成撞车。
 
-加速方法：
-- 换用 Qwen3.5-4B GGUF（约 3 GB）→ 释放 3 GB → 减少 lowvram 抖动 → 每张约 30 秒
-- 或在图像生成前停止 llama-server 子进程（违背了常驻设计的初衷，但可通过 `/health` 与信号机制实现）
+### 每次 LLM 调用都要 30 秒以上
 
-### 首次 LLM 调用超过 60 秒
-
-模型冷启动加载。GGUF 文件约 6 GB；磁盘缓存未命中时较慢。首次调用之后，每次 LLM 调用应在 2–3 秒。如果首次调用持续超过 `QWEN35_START_TIMEOUT`，请在 `.env` 中调高它。
+这是 `QWEN35_OFFLOAD_AFTER_CALL=1` 的冷启动代价 —— llama-server 在每次调用后都被杀掉，所以每次都要重新加载 GGUF。如果你的工作流是连续多次 LLM 调用聚在一起，把 `QWEN35_OFFLOAD_AFTER_CALL` 设为 0 保留权重常驻，改用空闲计时器兜底。
 
 ### 生成图出现身份串扰（本应只改衣服，却连发型/面部都变了）
 
@@ -912,14 +927,15 @@ qwen-image-agent/
 ├── comfyui_nodes/
 │   └── qwen35_persistent/      # 软链接进 ComfyUI/custom_nodes/
 │       ├── __init__.py         # NODE_CLASS_MAPPINGS
-│       ├── server.py           # PersistentServer（llama-server 子进程）
+│       ├── server.py           # Qwen35HTTPClient（纯 HTTP 转发层）
 │       ├── node.py             # Qwen35Persistent ComfyUI 节点
 │       └── README.md
 ├── agent/
 │   ├── core.py                 # QwenImageAgent 编排器
 │   ├── planner.py              # 信息层 / 内容层 / 生成层规划
 │   ├── grounding.py            # 推理 / 搜索 / 记忆 / 反馈锚定
-│   ├── qwen_client.py          # 经 ComfyUI HTTP 调用 Qwen3.5（文本 + 视觉）
+│   ├── qwen_client.py          # 经 ComfyUI HTTP 调 Qwen3.5；每次调用挂 VLMServer 生命周期
+│   ├── vlm_server.py           # VLMServer：agent 拥有的 llama-server 子进程 + 用完就 offload
 │   ├── comfyui_client.py       # ComfyUI HTTP 客户端
 │   ├── web_search.py           # DDG（可选）+ Bing 图像搜索
 │   ├── memory_store.py         # 按用户的 JSON 记忆

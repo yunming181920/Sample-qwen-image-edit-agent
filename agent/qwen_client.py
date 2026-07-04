@@ -1,17 +1,29 @@
 """Unified Qwen3.5 client — routes text and vision calls through ComfyUI.
 
-Replaces the old LLMClient + VLMClient pair. Same call shapes so planner.py
-and grounding.py keep working unchanged. ComfyUI runs the Qwen35Persistent
-custom node (in comfyui_nodes/qwen35_persistent/) which keeps a llama-server
-subprocess alive for the lifetime of the ComfyUI process — first call pays
-the model-load, subsequent calls are ~3s each.
+Same call shapes so planner.py and grounding.py keep working unchanged.
+ComfyUI runs the Qwen35Persistent custom node (in
+comfyui_nodes/qwen35_persistent/) which forwards HTTP calls to a
+`llama-server` subprocess owned by THIS process via VLMServer
+(agent/vlm_server.py).
+
+CPU-only mode (default): `QWEN35_NGL=0` keeps the model entirely on CPU,
+so it uses zero VRAM and never contends with Qwen-Image-Edit. The llama-server
+subprocess is spawned lazily on first call and kept alive for the agent's
+lifetime — no offload, no respawn, no per-call cold-start tax. Inference is
+CPU-bound (~50-150 ms/token on a modern multi-core CPU).
+
+GPU mode (optional): set `QWEN35_NGL=99` to put layers on GPU. Then enable
+the symmetric offload so the LLM and diffusion model don't fight for VRAM:
+  - `QWEN35_FREE_COMFYUI_BEFORE_CALL=1` — POST ComfyUI /free before each
+    LLM call so the diffusion model unloads.
+  - `QWEN35_OFFLOAD_AFTER_CALL=1` — kill llama-server after each call so
+    the next render has full VRAM.
 
 Multi-turn: callers that maintain an OpenAI-style `messages` list (e.g. the
 Streamlit chat UI) can use `chat_messages()` / `chat_messages_sync()` — they
 pass the full conversation straight to llama-server via the
-`__MESSAGES_JSON__` substitution token, which the Qwen35Persistent node
-detects and forwards verbatim. When `messages` is empty the call falls back
-to the legacy single-turn `system + user` shape.
+`__MESSAGES_JSON__` substitution token. When `messages` is empty the call
+falls back to the legacy single-turn `system + user` shape.
 """
 
 from __future__ import annotations
@@ -19,20 +31,30 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Iterator, Optional, Sequence, Union
 
 from agent.comfyui_client import ComfyUIClient
+from agent.vlm_server import VLMServer
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 ImageInput = Union[str, bytes, Path]
 
 
 class QwenClient:
-    """Single backend for text and vision Qwen3.5 calls via ComfyUI."""
+    """Qwen3.5 (LLM + VLM) via ComfyUI → Qwen35Persistent → llama-server."""
 
     def __init__(
         self,
@@ -51,9 +73,32 @@ class QwenClient:
         self.repeat_penalty = (
             repeat_penalty if repeat_penalty is not None else settings.llm_repeat_penalty
         )
+        self._vlm = VLMServer.instance()
+        # Only relevant in GPU mode (NGL>0). In CPU mode (NGL=0) the LLM uses
+        # no VRAM, so no orchestration is needed and these flags are no-ops.
+        self._free_comfyui_before_call = _env_bool(
+            "QWEN35_FREE_COMFYUI_BEFORE_CALL", True
+        )
+
+    @contextmanager
+    def _vlm_session(self) -> Iterator[None]:
+        """Spawn llama-server around each call; optionally free ComfyUI VRAM.
+
+        In CPU mode (NGL=0) the LLM never touches VRAM, so neither side of
+        the orchestration has any effect — the model is kept resident and
+        the diffusion model isn't disturbed. In GPU mode (NGL>0) this is
+        what keeps the two models from OOM'ing each other.
+        """
+        if self._free_comfyui_before_call and self._vlm.ngl > 0:
+            _run_sync(self.comfyui.free_models())
+        self._vlm.ensure_running()
+        try:
+            yield
+        finally:
+            self._vlm.after_call()
 
     # ------------------------------------------------------------------
-    # Text-only — drop-in for the old LLMClient
+    # Text-only
     # ------------------------------------------------------------------
 
     def chat(
@@ -65,7 +110,12 @@ class QwenClient:
         response_format: Optional[dict] = None,
     ) -> str:
         del response_format  # legacy kwarg; ignored (no native JSON mode)
-        return self._run_text(system, user, temperature, max_tokens)
+        messages = [
+            {"role": "system", "content": (system or "").strip()},
+            {"role": "user", "content": user or ""},
+        ]
+        with self._vlm_session():
+            return self._post_chat_to_comfyui(messages, [], temperature, max_tokens)
 
     def chat_json(
         self,
@@ -74,12 +124,12 @@ class QwenClient:
         temperature: float = 0.2,
         max_tokens: int = 2048,
     ) -> Any:
-        text = self.chat(
-            system=system,
-            user=user,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        messages = [
+            {"role": "system", "content": (system or "").strip()},
+            {"role": "user", "content": user or ""},
+        ]
+        with self._vlm_session():
+            text = self._post_chat_to_comfyui(messages, [], temperature, max_tokens)
         try:
             return _parse_json_lenient(text)
         except Exception as e:
@@ -91,9 +141,6 @@ class QwenClient:
 
     # ------------------------------------------------------------------
     # Multi-turn entry points — pass a full messages list straight through.
-    # Use these when the caller maintains conversation history (chat UI,
-    # chained edits). The legacy (system, user) calls above remain unchanged
-    # for the existing single-turn planner/grounding code.
     # ------------------------------------------------------------------
 
     def chat_messages(
@@ -104,19 +151,12 @@ class QwenClient:
     ) -> str:
         """Text-only multi-turn chat. `messages` is OpenAI-style.
 
-        Falls back to the legacy single-turn path when `messages` is empty,
-        so callers that aren't tracking history yet keep working.
+        Falls back to the legacy single-turn path when `messages` is empty.
         """
         if not messages:
             return self.chat(system="", user="", temperature=temperature, max_tokens=max_tokens)
-        subs = self._base_subs("", "", temperature, max_tokens)
-        subs["__MESSAGES_JSON__"] = json.dumps(list(messages), ensure_ascii=False)
-        coro = self.comfyui.run_text_workflow(
-            workflow_template_path=settings.qwen35_text_workflow_path,
-            substitutions=subs,
-            input_image_path=None,
-        )
-        return _run_sync(coro).strip()
+        with self._vlm_session():
+            return self._post_chat_to_comfyui(list(messages), [], temperature, max_tokens)
 
     def chat_messages_sync(
         self,
@@ -129,8 +169,6 @@ class QwenClient:
 
         When `images` is non-empty, the call is routed through the vision
         workflow (single image) or the multi-image vision workflow (N>1).
-        The `messages` list is still what the LLM sees as conversation history;
-        images are attached to the final user turn.
         """
         if not messages:
             return self.chat_sync(
@@ -139,50 +177,11 @@ class QwenClient:
             )
         temp = temperature if temperature is not None else self.temperature
         toks = max_tokens if max_tokens is not None else self.max_tokens
-        subs = self._base_subs("", "", temp, toks)
-        subs["__MESSAGES_JSON__"] = json.dumps(list(messages), ensure_ascii=False)
-
-        if not images:
-            coro = self.comfyui.run_text_workflow(
-                workflow_template_path=settings.qwen35_text_workflow_path,
-                substitutions=subs,
-                input_image_path=None,
-            )
-            return _run_sync(coro).strip()
-
-        if len(images) == 1:
-            image_path = str(images[0]) if isinstance(images[0], (str, Path)) else None
-            coro = self.comfyui.run_text_workflow(
-                workflow_template_path=settings.qwen35_vision_workflow_path,
-                substitutions=subs,
-                input_image_path=image_path,
-            )
-            return _run_sync(coro).strip()
-
-        local_paths: list[str] = []
-        for img in images:
-            if isinstance(img, (str, Path)):
-                p = str(img)
-                if not Path(p).exists():
-                    raise FileNotFoundError(f"Image not found: {p}")
-                local_paths.append(p)
-            else:
-                raise TypeError(
-                    "Multi-image vision currently requires local file paths "
-                    f"(got {type(img)})."
-                )
-        workflow = _build_multi_image_vision_workflow(len(local_paths))
-        coro = self.comfyui.run_text_workflow_dict(
-            workflow=workflow,
-            substitutions=subs,
-            input_image_paths=local_paths,
-        )
-        return _run_sync(coro).strip()
+        with self._vlm_session():
+            return self._post_chat_to_comfyui(list(messages), list(images), temp, toks)
 
     # ------------------------------------------------------------------
     # Vision — drop-in for the old VLMClient.chat_sync / chat_json_sync.
-    # Multi-image `images` lists are scored sequentially (one image per call);
-    # callers that want batch judgment should loop themselves and aggregate.
     # ------------------------------------------------------------------
 
     def chat_sync(
@@ -193,23 +192,14 @@ class QwenClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
     ) -> str:
-        if not images:
-            return self._run_text(
-                system, prompt,
-                temperature if temperature is not None else self.temperature,
-                max_tokens if max_tokens is not None else self.max_tokens,
-            )
-        if len(images) == 1:
-            return self._run_vision(
-                system, prompt, images[0],
-                temperature if temperature is not None else self.temperature,
-                max_tokens if max_tokens is not None else self.max_tokens,
-            )
-        return self._run_vision_multi(
-            system, prompt, list(images),
-            temperature if temperature is not None else self.temperature,
-            max_tokens if max_tokens is not None else self.max_tokens,
-        )
+        temp = temperature if temperature is not None else self.temperature
+        toks = max_tokens if max_tokens is not None else self.max_tokens
+        messages = [
+            {"role": "system", "content": (system or "").strip()},
+            {"role": "user", "content": prompt or ""},
+        ]
+        with self._vlm_session():
+            return self._post_chat_to_comfyui(messages, list(images), temp, toks)
 
     def chat_json_sync(
         self,
@@ -230,56 +220,40 @@ class QwenClient:
 
     @property
     def enabled(self) -> bool:
-        return True  # always enabled if ComfyUI is up
+        return True
 
     # ------------------------------------------------------------------
     # Internal — drive ComfyUI text-output workflows
     # ------------------------------------------------------------------
 
-    def _run_text(self, system: str, user: str, temperature: float, max_tokens: int) -> str:
-        subs = self._base_subs(system, user, temperature, max_tokens)
-        coro = self.comfyui.run_text_workflow(
-            workflow_template_path=settings.qwen35_text_workflow_path,
-            substitutions=subs,
-            input_image_path=None,
-        )
-        return _run_sync(coro).strip()
-
-    def _run_vision(
+    def _post_chat_to_comfyui(
         self,
-        system: str,
-        prompt: str,
-        image: ImageInput,
-        temperature: float,
-        max_tokens: int,
-    ) -> str:
-        subs = self._base_subs(system, prompt, temperature, max_tokens)
-        image_path = str(image) if isinstance(image, (str, Path)) else None
-        coro = self.comfyui.run_text_workflow(
-            workflow_template_path=settings.qwen35_vision_workflow_path,
-            substitutions=subs,
-            input_image_path=image_path,
-        )
-        return _run_sync(coro).strip()
-
-    def _run_vision_multi(
-        self,
-        system: str,
-        prompt: str,
+        messages: list[dict],
         images: list[ImageInput],
         temperature: float,
         max_tokens: int,
     ) -> str:
-        """Run a vision call with N>1 images.
+        subs = self._base_subs("", "", temperature, max_tokens)
+        subs["__MESSAGES_JSON__"] = json.dumps(messages, ensure_ascii=False)
 
-        Builds a workflow that loads each image via a separate LoadImage node,
-        chains them through ImageBatch nodes into one batched tensor
-        [N,H,W,C], and feeds the batch to a single Qwen35Persistent node.
-        The node splits the batch back into N image_url entries in the
-        OpenAI vision payload, so Qwen3.5 sees all images at once — used
-        for comparative ranking in image rerank.
-        """
-        # All images must be local paths — ComfyUI uploads them.
+        if not images:
+            coro = self.comfyui.run_text_workflow(
+                workflow_template_path=settings.qwen35_text_workflow_path,
+                substitutions=subs,
+                input_image_path=None,
+            )
+            return _run_sync(coro).strip()
+
+        if len(images) == 1:
+            image_path = str(images[0]) if isinstance(images[0], (str, Path)) else None
+            coro = self.comfyui.run_text_workflow(
+                workflow_template_path=settings.qwen35_vision_workflow_path,
+                substitutions=subs,
+                input_image_path=image_path,
+            )
+            return _run_sync(coro).strip()
+
+        # Multi-image: build dynamic workflow.
         local_paths: list[str] = []
         for img in images:
             if isinstance(img, (str, Path)):
@@ -290,10 +264,8 @@ class QwenClient:
             else:
                 raise TypeError(
                     "Multi-image vision currently requires local file paths "
-                    f"(got {type(img)}). Write bytes to disk first."
+                    f"(got {type(img)})."
                 )
-
-        subs = self._base_subs(system, prompt, temperature, max_tokens)
         workflow = _build_multi_image_vision_workflow(len(local_paths))
         coro = self.comfyui.run_text_workflow_dict(
             workflow=workflow,
@@ -317,9 +289,6 @@ class QwenClient:
             "__TOP_P__": f"{float(self.top_p):.3f}",
             "__TOP_K__": str(int(self.top_k)),
             "__REPEAT_PENALTY__": f"{float(self.repeat_penalty):.3f}",
-            # Single-turn callers leave this empty so the node falls back to
-            # the system_prompt + user_prompt pair. Multi-turn callers inject
-            # the JSON-encoded messages list, which overrides the pair.
             "__MESSAGES_JSON__": "",
         }
 
@@ -332,15 +301,12 @@ def _build_multi_image_vision_workflow(n: int) -> dict:
       200..200+n-2   ImageBatch (chain: batch[i] = ImageBatch(batch[i-1] | load[i+1]))
       1              Qwen35Persistent (image input <- last batch output)
       2              ShowText|pysssss
-
-    For n=1 the LoadImage output goes straight to Qwen35Persistent (no batch).
     """
     if n < 1:
         raise ValueError(f"need at least 1 image, got {n}")
 
     workflow: dict = {}
 
-    # LoadImage nodes (numeric-string IDs keep ComfyUI's API format happy).
     load_ids: list[str] = []
     for i in range(n):
         node_id = str(100 + i)
@@ -350,7 +316,6 @@ def _build_multi_image_vision_workflow(n: int) -> dict:
         }
         load_ids.append(node_id)
 
-    # Chain ImageBatch nodes to fold all loads into one [N,H,W,C] tensor.
     if n == 1:
         image_input = [load_ids[0], 0]
     else:
@@ -367,8 +332,6 @@ def _build_multi_image_vision_workflow(n: int) -> dict:
             prev = [batch_id, 0]
         image_input = prev
 
-    # Qwen35Persistent — substitutions match _base_subs() plus the implicit
-    # image input wired above.
     workflow["1"] = {
         "class_type": "Qwen35Persistent",
         "inputs": {
@@ -392,7 +355,7 @@ def _build_multi_image_vision_workflow(n: int) -> dict:
 
 
 # ----------------------------------------------------------------------
-# Helpers — moved verbatim from the deleted agent/llm_client.py
+# Helpers
 # ----------------------------------------------------------------------
 
 
@@ -404,19 +367,13 @@ def _run_sync(coro):
         loop = None
     if loop is None or not loop.is_running():
         return asyncio.run(coro)
-    # Inside a running loop — run the coroutine on a worker thread.
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
         return ex.submit(asyncio.run, coro).result()
 
 
 def _parse_json_lenient(text: str) -> Any:
-    """Tolerant JSON parser.
-
-    Qwen3.5 (and most local LLMs) emit slightly broken JSON: literal newlines
-    inside string values, smart quotes, trailing commas. We sanitize the
-    string before handing it to the strict stdlib parser.
-    """
+    """Tolerant JSON parser for slightly-broken LLM output."""
     import json
 
     s = text.strip()
@@ -426,7 +383,6 @@ def _parse_json_lenient(text: str) -> Any:
             s = s[4:]
     s = s.strip()
 
-    # Find the outermost {...} or [...] span (skip leading prose)
     for opener, closer in (("{", "}"), ("[", "]")):
         start = s.find(opener)
         end = s.rfind(closer)
@@ -448,11 +404,7 @@ def _parse_json_lenient(text: str) -> Any:
 
 
 def _sanitize_json_strings(s: str) -> str:
-    """Escape literal control characters that appear *inside* JSON string values.
-
-    Walks the string char by char, tracking whether we're inside a `"..."` literal.
-    Inside a string, converts raw \\n / \\r / \\t to their escaped forms.
-    """
+    """Escape literal control characters that appear *inside* JSON string values."""
     out = []
     in_str = False
     escape = False
@@ -462,7 +414,6 @@ def _sanitize_json_strings(s: str) -> str:
             if ch == '"':
                 in_str = True
             continue
-        # We're inside a string
         if escape:
             out.append(ch)
             escape = False

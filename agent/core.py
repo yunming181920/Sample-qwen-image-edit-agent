@@ -12,10 +12,11 @@ Wires planner + grounding + renderer in the order described in the paper:
         ↓
     Feedback Loop                  [QwenClient VLM eval, re-render via ComfyUI]
 
-ComfyUI is the single backend. Qwen3.5 (LLM + VLM) runs via the
-Qwen35Persistent custom node which keeps a llama-server subprocess alive
-inside ComfyUI's process tree. No VRAM orchestrator is needed — ComfyUI
-manages its own model memory.
+VRAM orchestration: llama-server (Qwen3.5 LLM + VLM) runs as a sibling of
+ComfyUI, spawned by the agent process via VLMServer (agent/vlm_server.py).
+By default every QwenClient call does ensure_running → call → stop, so
+VRAM is freed for Qwen-Image-Edit between rounds. The Qwen35Persistent
+custom node in ComfyUI is now an HTTP forwarder, no subprocess logic.
 """
 from __future__ import annotations
 

@@ -84,6 +84,26 @@ class ComfyUIClient:
     # Image upload
     # ------------------------------------------------------------------
 
+    async def free_models(self) -> None:
+        """Tell ComfyUI to unload every loaded model and free its VRAM.
+
+        POST /free with unload_models=true. Used by QwenClient before
+        spawning llama-server so the diffusion model and the LLM never
+        fight over VRAM on small GPUs (16 GB). On large GPUs (24 GB+)
+        the call is still safe — just a no-op when nothing's loaded.
+        """
+        try:
+            resp = await self.http.post(
+                f"{self.endpoint}/free",
+                json={"unload_models": True, "free_memory": True},
+            )
+            resp.raise_for_status()
+            logger.info("ComfyUI models unloaded (VRAM freed for llama-server)")
+        except Exception as e:
+            # Don't fail the LLM call just because we couldn't free —
+            # llama-server might still fit. Log and move on.
+            logger.warning(f"ComfyUI /free failed (continuing anyway): {e}")
+
     async def upload_image(self, local_path: str | Path, subfolder: str = "") -> str:
         """Upload a local image and return the server-side filename.
 

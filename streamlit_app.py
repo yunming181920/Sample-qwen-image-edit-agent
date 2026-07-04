@@ -34,7 +34,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 import streamlit as st
 
@@ -49,6 +49,10 @@ logger = logging.getLogger(__name__)
 OUTPUT_DIR = os.getenv("AGENT_OUTPUT_DIR", "./outputs")
 CHAT_OUTPUT_DIR = Path(OUTPUT_DIR) / "chat"
 CHAT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Cap image preview width so renders / uploads don't dominate the chat panel.
+# Override via env var if you want them bigger/smaller.
+IMAGE_PREVIEW_WIDTH = int(os.getenv("STREAMLIT_IMAGE_WIDTH", "360"))
 
 
 # ----------------------------------------------------------------------
@@ -103,15 +107,24 @@ async def run_one_turn(
     steps: int,
     cfg: float,
     negative: str,
+    on_event: Optional[Callable[[str, Any], None]] = None,
 ) -> ChatMessage:
     """Run a single agent turn and return the assistant ChatMessage."""
 
     msg = ChatMessage(role="assistant", text="", raw_user_text=None)
     status: List[str] = []
 
+    def emit(event_type: str, payload: Any) -> None:
+        if on_event is not None:
+            try:
+                on_event(event_type, payload)
+            except Exception:
+                logger.exception("on_event callback failed for %s", event_type)
+
     def add(line: str) -> None:
         status.append(line)
         msg.status = list(status)
+        emit("status", {"text": line})
 
     add("🔧 Initializing QwenImageAgent …")
 
@@ -147,20 +160,32 @@ async def run_one_turn(
         await _run(agent.info_planner.plan, state)
         state.scenario = classify_scenario(user_ctx, state.questions)
         add(f"🎯 Scenario: {state.scenario.value.replace('_', ' ')}")
+        emit("info_plan", {"questions": list(state.questions)})
 
         add("🧠🔎 Reason + search grounding (parallel) …")
         await asyncio.gather(
             _run(agent.reason_g.ground, state),
             _run(agent.search_g.ground, state),
         )
+        ref_paths = list(state.search.image_paths)
+        if ref_paths:
+            emit("references", {
+                "paths": ref_paths,
+                "roles": dict(state.search.images_by_role),
+            })
 
         add("✍️ Content-level planning …")
         await _run(agent.content_planner.assemble, state)
+        emit("content_plan", {
+            "intent": (state.generation.extra or {}).get("intent", "") if state.generation else "",
+            "prompt": state.current_prompt,
+        })
 
         workflow_path, input_image_for_render, extra_refs = agent._route_by_scenario(state)
         wf_name = Path(workflow_path).stem
         src_name = Path(input_image_for_render).name if input_image_for_render else "(T2I)"
         add(f"🗂️ Workflow: {wf_name} | source: {src_name}")
+        emit("workflow", {"workflow": wf_name, "source": src_name})
 
         final_image: Optional[str] = None
         async with agent.comfyui as comfy:
@@ -183,6 +208,11 @@ async def run_one_turn(
                 msg.image_path = last_image
                 msg.text = state.current_prompt
                 add(f"✅ Round {round_idx + 1} rendered.")
+                emit("render", {
+                    "round": round_idx + 1,
+                    "image_path": last_image,
+                    "final": round_idx >= max_rounds,
+                })
 
                 if round_idx >= max_rounds:
                     add(f"⏹️ Reached max rounds ({max_rounds}); stopping.")
@@ -202,6 +232,12 @@ async def run_one_turn(
 
                 passed = bool(fb.items) and all(i.passed for i in fb.items)
                 add(f"📋 Feedback: {_short(fb.summary, 140)}")
+                emit("feedback", {
+                    "round": round_idx + 1,
+                    "summary": fb.summary,
+                    "items": list(fb.items),
+                    "passed": passed,
+                })
                 if passed:
                     add("🎉 All checklist items passed.")
                     break
@@ -235,6 +271,65 @@ async def run_one_turn(
 # UI
 # ----------------------------------------------------------------------
 
+
+def _render_event(event_type: str, payload: Any) -> None:
+    """Render one intermediate event into the active st.status container.
+
+    Called from the main thread between pipeline awaits. Failures are
+    swallowed by the caller (emit()) so a UI glitch never kills the run.
+    """
+    if event_type == "status":
+        st.markdown(f"⏳ {payload.get('text', '')}")
+    elif event_type == "info_plan":
+        questions = payload.get("questions") or []
+        if not questions:
+            return
+        st.markdown(f"**Raised {len(questions)} context questions:**")
+        for q in questions:
+            route = q.route.value if hasattr(q.route, "value") else str(q.route)
+            st.markdown(f"- [`{route}`] {q.question}")
+    elif event_type == "references":
+        paths = payload.get("paths") or []
+        roles = payload.get("roles") or {}
+        if not paths:
+            return
+        st.markdown(f"**Reference images ({len(paths)}):**")
+        role_by_path = {p: r for r, p in roles.items()}
+        cols = st.columns(min(4, len(paths)))
+        for col, p in zip(cols, paths[:4]):
+            label = role_by_path.get(p, "")
+            col.image(p, caption=label or None, use_container_width=True)
+    elif event_type == "content_plan":
+        intent = payload.get("intent", "") or "n/a"
+        prompt = payload.get("prompt", "")
+        st.markdown(f"**Intent:** `{intent}`  •  **Rewritten prompt:** {_short(prompt, 400)}")
+    elif event_type == "workflow":
+        wf = payload.get("workflow", "")
+        src = payload.get("source", "")
+        st.markdown(f"🗂️ Workflow: `{wf}`  |  source: `{src}`")
+    elif event_type == "render":
+        round_idx = payload.get("round", "?")
+        img = payload.get("image_path")
+        final = payload.get("final", False)
+        if img and Path(img).exists():
+            cap = f"Round {round_idx}" + (" (final)" if final else "")
+            st.image(img, caption=cap, width=IMAGE_PREVIEW_WIDTH)
+    elif event_type == "feedback":
+        round_idx = payload.get("round", "?")
+        items = payload.get("items") or []
+        summary = payload.get("summary", "")
+        passed = payload.get("passed", False)
+        head = "✅ All checks passed" if passed else "❌ Some checks failed"
+        st.markdown(f"**Round {round_idx} feedback — {head}:**")
+        if summary:
+            st.caption(_short(summary, 200))
+        for it in items:
+            mark = "✅" if it.passed else "❌"
+            txt = _short(it.checklist_item or "", 140)
+            note = f" — {_short(it.note, 160)}" if it.note else ""
+            st.markdown(f"{mark} {txt}{note}")
+
+
 def _render_message(idx: int, m: ChatMessage) -> None:
     """Render a single chat bubble."""
     if m.role == "user":
@@ -242,13 +337,13 @@ def _render_message(idx: int, m: ChatMessage) -> None:
             if m.raw_user_text:
                 st.markdown(m.raw_user_text)
             if m.image_path and Path(m.image_path).exists():
-                st.image(m.image_path, use_container_width=True)
+                st.image(m.image_path, width=IMAGE_PREVIEW_WIDTH)
     else:
         with st.chat_message("assistant"):
             if m.text:
                 st.markdown("**Rewritten prompt:**\n\n" + m.text)
             if m.image_path and Path(m.image_path).exists():
-                st.image(m.image_path, use_container_width=True)
+                st.image(m.image_path, width=IMAGE_PREVIEW_WIDTH)
             if m.status:
                 with st.expander(f"Agent log ({len(m.status)} lines)", expanded=False):
                     st.markdown(_status_md(m.status))
@@ -352,27 +447,38 @@ def build_ui() -> None:
     )
     st.session_state.messages.append(user_msg)
 
-    # Run the agent turn — display a spinner while it works.
-    with st.spinner("Agent is running…"):
-        coro = run_one_turn(
-            user_text=prompt,
-            source_image=source_image,
-            history=st.session_state.messages[:-1],
-            max_rounds=st.session_state.max_rounds,
-            user_id=st.session_state.user_id,
-            seed=seed,
-            steps=steps,
-            cfg=cfg,
-            negative=negative,
-        )
-        try:
-            assistant_msg = asyncio.run(coro)
-        except RuntimeError:
-            # Streamlit sometimes re-enters with a running loop; fall back to
-            # a worker thread.
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                assistant_msg = ex.submit(asyncio.run, coro).result()
+    # Run the agent turn — surface intermediate state into a live status
+    # container so the user sees planning, references, and per-round renders
+    # as they happen (instead of a spinner for ~3-5 minutes).
+    with st.chat_message("assistant"):
+        with st.status("Agent is running…", expanded=True) as status_widget:
+            coro = run_one_turn(
+                user_text=prompt,
+                source_image=source_image,
+                history=st.session_state.messages[:-1],
+                max_rounds=st.session_state.max_rounds,
+                user_id=st.session_state.user_id,
+                seed=seed,
+                steps=steps,
+                cfg=cfg,
+                negative=negative,
+                on_event=_render_event,
+            )
+            try:
+                assistant_msg = asyncio.run(coro)
+            except RuntimeError:
+                # Streamlit sometimes re-enters with a running loop; fall
+                # back to a worker thread. Events emitted from the worker
+                # thread may be dropped (st.* isn't thread-safe), but the
+                # final result still lands in session_state below.
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                    assistant_msg = ex.submit(asyncio.run, coro).result()
+            status_widget.update(
+                label="Agent finished",
+                state="complete" if assistant_msg.done else "error",
+                expanded=False,
+            )
 
     st.session_state.messages.append(assistant_msg)
     st.rerun()
