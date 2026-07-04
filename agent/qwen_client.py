@@ -5,11 +5,19 @@ and grounding.py keep working unchanged. ComfyUI runs the Qwen35Persistent
 custom node (in comfyui_nodes/qwen35_persistent/) which keeps a llama-server
 subprocess alive for the lifetime of the ComfyUI process — first call pays
 the model-load, subsequent calls are ~3s each.
+
+Multi-turn: callers that maintain an OpenAI-style `messages` list (e.g. the
+Streamlit chat UI) can use `chat_messages()` / `chat_messages_sync()` — they
+pass the full conversation straight to llama-server via the
+`__MESSAGES_JSON__` substitution token, which the Qwen35Persistent node
+detects and forwards verbatim. When `messages` is empty the call falls back
+to the legacy single-turn `system + user` shape.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
@@ -80,6 +88,96 @@ class QwenClient:
             logger.error(text[:2000] if text else "(empty)")
             logger.error("--- end raw ---")
             raise
+
+    # ------------------------------------------------------------------
+    # Multi-turn entry points — pass a full messages list straight through.
+    # Use these when the caller maintains conversation history (chat UI,
+    # chained edits). The legacy (system, user) calls above remain unchanged
+    # for the existing single-turn planner/grounding code.
+    # ------------------------------------------------------------------
+
+    def chat_messages(
+        self,
+        messages: Sequence[dict],
+        temperature: float = 0.3,
+        max_tokens: int = 2048,
+    ) -> str:
+        """Text-only multi-turn chat. `messages` is OpenAI-style.
+
+        Falls back to the legacy single-turn path when `messages` is empty,
+        so callers that aren't tracking history yet keep working.
+        """
+        if not messages:
+            return self.chat(system="", user="", temperature=temperature, max_tokens=max_tokens)
+        subs = self._base_subs("", "", temperature, max_tokens)
+        subs["__MESSAGES_JSON__"] = json.dumps(list(messages), ensure_ascii=False)
+        coro = self.comfyui.run_text_workflow(
+            workflow_template_path=settings.qwen35_text_workflow_path,
+            substitutions=subs,
+            input_image_path=None,
+        )
+        return _run_sync(coro).strip()
+
+    def chat_messages_sync(
+        self,
+        messages: Sequence[dict],
+        images: Sequence[ImageInput] = (),
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        """Multi-turn chat with optional vision input.
+
+        When `images` is non-empty, the call is routed through the vision
+        workflow (single image) or the multi-image vision workflow (N>1).
+        The `messages` list is still what the LLM sees as conversation history;
+        images are attached to the final user turn.
+        """
+        if not messages:
+            return self.chat_sync(
+                system="", prompt="", images=images,
+                temperature=temperature, max_tokens=max_tokens,
+            )
+        temp = temperature if temperature is not None else self.temperature
+        toks = max_tokens if max_tokens is not None else self.max_tokens
+        subs = self._base_subs("", "", temp, toks)
+        subs["__MESSAGES_JSON__"] = json.dumps(list(messages), ensure_ascii=False)
+
+        if not images:
+            coro = self.comfyui.run_text_workflow(
+                workflow_template_path=settings.qwen35_text_workflow_path,
+                substitutions=subs,
+                input_image_path=None,
+            )
+            return _run_sync(coro).strip()
+
+        if len(images) == 1:
+            image_path = str(images[0]) if isinstance(images[0], (str, Path)) else None
+            coro = self.comfyui.run_text_workflow(
+                workflow_template_path=settings.qwen35_vision_workflow_path,
+                substitutions=subs,
+                input_image_path=image_path,
+            )
+            return _run_sync(coro).strip()
+
+        local_paths: list[str] = []
+        for img in images:
+            if isinstance(img, (str, Path)):
+                p = str(img)
+                if not Path(p).exists():
+                    raise FileNotFoundError(f"Image not found: {p}")
+                local_paths.append(p)
+            else:
+                raise TypeError(
+                    "Multi-image vision currently requires local file paths "
+                    f"(got {type(img)})."
+                )
+        workflow = _build_multi_image_vision_workflow(len(local_paths))
+        coro = self.comfyui.run_text_workflow_dict(
+            workflow=workflow,
+            substitutions=subs,
+            input_image_paths=local_paths,
+        )
+        return _run_sync(coro).strip()
 
     # ------------------------------------------------------------------
     # Vision — drop-in for the old VLMClient.chat_sync / chat_json_sync.
@@ -219,6 +317,10 @@ class QwenClient:
             "__TOP_P__": f"{float(self.top_p):.3f}",
             "__TOP_K__": str(int(self.top_k)),
             "__REPEAT_PENALTY__": f"{float(self.repeat_penalty):.3f}",
+            # Single-turn callers leave this empty so the node falls back to
+            # the system_prompt + user_prompt pair. Multi-turn callers inject
+            # the JSON-encoded messages list, which overrides the pair.
+            "__MESSAGES_JSON__": "",
         }
 
 
@@ -278,6 +380,7 @@ def _build_multi_image_vision_workflow(n: int) -> dict:
             "top_k": "__TOP_K__",
             "repeat_penalty": "__REPEAT_PENALTY__",
             "enable_thinking": False,
+            "messages_json": "__MESSAGES_JSON__",
             "image": image_input,
         },
     }

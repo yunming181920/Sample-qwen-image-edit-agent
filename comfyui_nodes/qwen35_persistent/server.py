@@ -208,24 +208,83 @@ class PersistentServer:
         max_tokens: int = 1024,
         enable_thinking: bool = False,
     ) -> str:
+        """Single-turn convenience wrapper around chat_messages()."""
+        messages = [
+            {"role": "system", "content": (system or "").strip()},
+            {"role": "user", "content": user or ""},
+        ]
+        return self.chat_messages(
+            messages=messages,
+            images=images,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repeat_penalty=repeat_penalty,
+            max_tokens=max_tokens,
+            enable_thinking=enable_thinking,
+        )
+
+    def chat_messages(
+        self,
+        messages: Sequence[dict],
+        images: Sequence[ImageInput] = (),
+        temperature: float = 0.7,
+        top_p: float = 0.8,
+        top_k: int = 20,
+        repeat_penalty: float = 1.0,
+        max_tokens: int = 1024,
+        enable_thinking: bool = False,
+    ) -> str:
+        """Multi-turn entry: pass a full message list straight to llama-server.
+
+        - `messages` is an OpenAI-style list of {role, content} dicts. The
+          last message should normally be role=user.
+        - `images`, when provided, are attached to the LAST user message as
+          image_url entries (vision). They override any string content of
+          that last user message with a multimodal content list.
+        - Reasoning control: when enable_thinking is False we prepend
+          "/no_think" to the last user text; "/think" otherwise.
+        """
         self.ensure_running()
-        with self._call_lock:
-            think_prefix = "/think" if enable_thinking else "/no_think"
+        if not messages:
+            raise ValueError("chat_messages requires a non-empty messages list")
+
+        # Defensive copy so we don't mutate caller's list.
+        msgs = [dict(m) for m in messages]
+
+        think_prefix = "/think" if enable_thinking else "/no_think"
+        # Attach the think toggle + optional vision content to the last user turn.
+        last_user_idx = None
+        for i in range(len(msgs) - 1, -1, -1):
+            if msgs[i].get("role") == "user":
+                last_user_idx = i
+                break
+        if last_user_idx is not None:
+            user_text = msgs[last_user_idx].get("content")
+            if isinstance(user_text, str):
+                user_text = f"{think_prefix}\n{user_text}" if user_text else think_prefix
+            else:
+                user_text = user_text or ""
+
             if images:
-                content: list = [{"type": "text", "text": f"{think_prefix}\n{user}"}]
+                content: list = []
+                if isinstance(user_text, str):
+                    if user_text:
+                        content.append({"type": "text", "text": user_text})
+                elif isinstance(user_text, list):
+                    content.extend(user_text)
                 for img in images:
                     content.append(
                         {"type": "image_url", "image_url": {"url": _to_data_url(img)}}
                     )
+                msgs[last_user_idx]["content"] = content
             else:
-                content = f"{think_prefix}\n{user}"
+                msgs[last_user_idx]["content"] = user_text
 
+        with self._call_lock:
             payload: dict[str, Any] = {
                 "model": "qwen3.5",
-                "messages": [
-                    {"role": "system", "content": (system or "").strip()},
-                    {"role": "user", "content": content},
-                ],
+                "messages": msgs,
                 "temperature": float(temperature),
                 "top_p": float(top_p),
                 "top_k": int(top_k),

@@ -1,0 +1,12 @@
+# Streamlit defaults for this project.
+# Picked up automatically when you run `streamlit run streamlit_app.py`
+# from the project root. Override per-launch with --server.address / --server.port.
+
+[server]
+address = "0.0.0.0"
+port = 8501
+headless = true
+fileWatcherType = "none"
+
+[browser]
+gatherUsageStats = false

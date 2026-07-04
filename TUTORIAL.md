@@ -209,6 +209,38 @@ asyncio.run(main())
 
 If you see `ConnectionError` or 400 `Value 20 smaller than min of 64: max_tokens`, fix the substitution value (the node enforces `max_tokens >= 64`).
 
+### Multi-turn smoke test
+
+The Qwen3.5 backend also supports **multi-turn** chat — pass a full OpenAI-style
+`messages` list and the model remembers earlier turns. Quick check:
+
+```bash
+cd /home/USER/github/qwen-image-agent
+python -c "
+import asyncio
+from agent.comfyui_client import ComfyUIClient
+from agent.qwen_client import QwenClient
+
+async def main():
+    async with ComfyUIClient() as comfy:
+        q = QwenClient(comfyui=comfy)
+        out = q.chat_messages(messages=[
+            {'role': 'system', 'content': 'You are a terse assistant.'},
+            {'role': 'user', 'content': 'My favorite color is teal.'},
+            {'role': 'assistant', 'content': 'Got it — your favorite color is teal.'},
+            {'role': 'user', 'content': 'What is my favorite color? Answer with just the color name.'},
+        ], temperature=0.0, max_tokens=64)
+        print(out)
+
+asyncio.run(main())
+"
+```
+
+**Expected**: `Teal` (proves multi-turn history is preserved). If you see
+something unrelated, the most likely cause is the `__MESSAGES_JSON__` token
+being stripped by an old workflow file — make sure
+`workflows/qwen35_text.json` includes `"messages_json": "__MESSAGES_JSON__"`.
+
 ---
 
 ## 9. Run the agent end-to-end
@@ -278,6 +310,32 @@ asyncio.run(main())
    ├─ VLM checklist evaluation
    └─ Re-render if fail (up to MAX_FEEDBACK_ROUNDS)
 ```
+
+### Streamlit multi-turn chat UI
+
+For interactive multi-turn editing ("draw a corgi", → "add a red bow tie",
+→ "now make it sunset"), use the chat UI. It chains each turn's output into
+the next turn's source automatically, and forwards full conversation history
+to Qwen3.5 via the new `__MESSAGES_JSON__` token so the LLM gets real
+multi-turn context.
+
+```bash
+pip install streamlit    # once, into the same env as the agent
+streamlit run streamlit_app.py
+# → Open http://localhost:8501 (or http://<your-host>:8501 from another machine)
+```
+
+`.streamlit/config.toml` already pins the defaults — `0.0.0.0:8501`, headless,
+no usage stats. Override per-launch with `--server.port 8555` etc.
+
+In the UI:
+- Type a prompt + (optional) image upload → press Enter.
+- The previous turn's output is automatically reused as the source when you
+  don't upload a new image. Toggle this off in the sidebar if you want each
+  prompt to stand alone.
+- Each assistant bubble has an "Agent log" expander showing every phase
+  transition for that turn.
+- Outputs land in `outputs/chat/`; uploads in `outputs/chat/uploads/`.
 
 ---
 
@@ -634,6 +692,34 @@ asyncio.run(main())
 
 如果出现 `ConnectionError`，或 400 错误 `Value 20 smaller than min of 64: max_tokens`，请修正替换值（节点强制要求 `max_tokens >= 64`）。
 
+### 多轮冒烟测试
+
+Qwen3.5 后端同时支持 **多轮**对话 —— 直接传一个完整的 OpenAI 风格 `messages` 列表，模型就能记住前几轮的内容。快速验证：
+
+```bash
+cd /home/USER/github/qwen-image-agent
+python -c "
+import asyncio
+from agent.comfyui_client import ComfyUIClient
+from agent.qwen_client import QwenClient
+
+async def main():
+    async with ComfyUIClient() as comfy:
+        q = QwenClient(comfyui=comfy)
+        out = q.chat_messages(messages=[
+            {'role': 'system', 'content': 'You are a terse assistant.'},
+            {'role': 'user', 'content': 'My favorite color is teal.'},
+            {'role': 'assistant', 'content': 'Got it — your favorite color is teal.'},
+            {'role': 'user', 'content': 'What is my favorite color? Answer with just the color name.'},
+        ], temperature=0.0, max_tokens=64)
+        print(out)
+
+asyncio.run(main())
+"
+```
+
+**预期结果**：输出 `Teal`（证明历史被正确保留）。如果返回的内容毫不相干，最常见的原因是旧的工作流文件丢了 `__MESSAGES_JSON__` token —— 检查 `workflows/qwen35_text.json` 里是否包含 `"messages_json": "__MESSAGES_JSON__"`。
+
 ---
 
 ## 9. 端到端运行智能体
@@ -703,6 +789,24 @@ asyncio.run(main())
    ├─ VLM 清单评估
    └─ 若不通过则重新渲染（最多 MAX_FEEDBACK_ROUNDS 轮）
 ```
+
+### Streamlit 多轮聊天 UI
+
+需要交互式多轮编辑（"画一只柯基" → "再给它加个红蝴蝶结" → "改成日落场景"）时，用聊天 UI。它会自动把上一轮的输出作为下一轮的源图，并把完整的对话历史通过新的 `__MESSAGES_JSON__` token 透传给 Qwen3.5，让 LLM 拿到真正的多轮上下文。
+
+```bash
+pip install streamlit    # 装一次，进 agent 所在的同一个 env
+streamlit run streamlit_app.py
+# → 打开 http://localhost:8501（或从另一台机器访问 http://<your-host>:8501）
+```
+
+`.streamlit/config.toml` 已经固定了默认值 —— `0.0.0.0:8501`、headless、关闭使用统计。需要临时覆盖可加 `--server.port 8555` 等。
+
+UI 内：
+- 输入提示词 + （可选）上传图片 → 回车提交。
+- 不上传新图时，会自动复用上一轮的输出作为源图。在侧边栏可以关掉这个开关，让每一轮独立。
+- 每个助手气泡下有 "Agent log" 折叠区，展示该轮每个阶段的进度。
+- 输出落在 `outputs/chat/`；上传图落在 `outputs/chat/uploads/`。
 
 ---
 

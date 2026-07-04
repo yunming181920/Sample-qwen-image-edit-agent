@@ -3,13 +3,26 @@
 First call starts the subprocess (~30-60s model load); subsequent calls reuse
 the loaded model (~3s each). Text-only when `image` is None; multimodal when
 an IMAGE is wired in.
+
+Two ways to drive the node:
+
+  1. Single-turn: leave `messages_json` empty, fill `system_prompt` + `user_prompt`.
+     Backwards-compatible with workflows that predate multi-turn support.
+  2. Multi-turn: pass a JSON-encoded list of {role, content} dicts via
+     `messages_json`. When non-empty, this OVERRIDES system_prompt + user_prompt
+     and is sent straight to llama-server's /v1/chat/completions as the
+     `messages` array.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any, Optional
 
 from .server import PersistentServer
+
+log = logging.getLogger("qwen35_persistent")
 
 
 class Qwen35Persistent:
@@ -30,6 +43,17 @@ class Qwen35Persistent:
             },
             "optional": {
                 "image": ("IMAGE", {"tooltip": "Optional image for vision tasks"}),
+                "messages_json": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": (
+                            "JSON-encoded OpenAI-style messages list for multi-turn chat. "
+                            "When non-empty, overrides system_prompt + user_prompt."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -49,6 +73,7 @@ class Qwen35Persistent:
         repeat_penalty: float,
         enable_thinking: bool,
         image: Optional[Any] = None,
+        messages_json: str = "",
     ) -> tuple:
         server = PersistentServer.instance()
         images: list = []
@@ -65,17 +90,48 @@ class Qwen35Persistent:
                     images = [image]
             except ImportError:
                 images = [image]
-        text = server.chat(
-            system=system_prompt,
-            user=user_prompt,
-            images=images,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            repeat_penalty=repeat_penalty,
-            max_tokens=max_tokens,
-            enable_thinking=enable_thinking,
-        )
+
+        # Multi-turn path: parse the messages JSON and bypass system_prompt/user_prompt.
+        # We accept the substitution token pre-resolution (empty string) as "no override".
+        messages_payload: list[dict] = []
+        if messages_json and messages_json.strip():
+            try:
+                parsed = json.loads(messages_json)
+            except json.JSONDecodeError as e:
+                log.warning(
+                    "messages_json provided but not valid JSON (%s); "
+                    "falling back to single-turn system+user", e
+                )
+                parsed = None
+            if isinstance(parsed, list):
+                messages_payload = [
+                    m for m in parsed
+                    if isinstance(m, dict) and "role" in m and "content" in m
+                ]
+
+        if messages_payload:
+            text = server.chat_messages(
+                messages=messages_payload,
+                images=images,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+            )
+        else:
+            text = server.chat(
+                system=system_prompt,
+                user=user_prompt,
+                images=images,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+            )
         return (text,)
 
 

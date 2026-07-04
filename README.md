@@ -141,6 +141,48 @@ Multi-image search-edit demo:
 python -m examples.demo
 ```
 
+## Web UI
+
+The project ships with a chat-style web UI that supports **multi-turn image
+editing**. Each turn can take the previous turn's output as its source image,
+so you can iteratively refine ("now add a red bow tie", "make the background
+warmer", …). Conversation history persists in the `MemoryStore`, and is also
+forwarded to Qwen3.5 as a full OpenAI-style `messages` list via the
+`__MESSAGES_JSON__` workflow token, so the LLM gets real conversation context
+(not just the latest turn).
+
+Run from the project root:
+
+```bash
+streamlit run streamlit_app.py
+```
+
+Defaults are picked up from `.streamlit/config.toml` (listens on `0.0.0.0:8501`,
+headless, no usage stats). Override per-launch with
+`--server.address 127.0.0.1 --server.port 8501` if needed.
+
+Sidebar controls: user ID, max feedback rounds, seed, steps, CFG, and a
+"Use previous output as source" toggle (default ON — turn it OFF when you
+want each prompt to stand alone).
+
+## Multi-turn support
+
+The Qwen3.5 backend supports multi-turn chat at the LLM level. Two layers:
+
+1. **Custom node** — `Qwen35Persistent` accepts an optional `messages_json`
+   STRING input (JSON-encoded OpenAI-style messages list). When non-empty,
+   it overrides `system_prompt` + `user_prompt` and is sent straight to
+   llama-server's `/v1/chat/completions`.
+2. **`QwenClient`** — `chat_messages()` (text-only) and `chat_messages_sync()`
+   (vision) inject the messages list via the `__MESSAGES_JSON__` substitution
+   token in `workflows/qwen35_text.json` / `qwen35_vision.json`. Empty token
+   falls back to the legacy single-turn `(system, user)` pair, so existing
+   planner/grounding code keeps working unchanged.
+
+Context budget: llama-server runs with `-c 8192` by default. Multi-turn
+chats with vision (each image is ~2700 tokens at 1440×1920) blow through
+this fast — raise `QWEN35_CTX` in `.env` if you see truncation.
+
 ## Project layout
 
 ```
@@ -163,12 +205,14 @@ qwen-image-agent/
 ├── workflows/
 │   ├── qwen_image_edit.json        # Single-image Qwen-Image-Edit 2511 + Lightning 4-step
 │   ├── qwen_image_edit_multi.json  # Multi-image (TextEncodeQwenImageEditPlus)
-│   ├── qwen35_text.json            # Qwen3.5 text inference → ShowText
-│   └── qwen35_vision.json          # Qwen3.5 vision inference → ShowText
+│   ├── qwen35_text.json            # Qwen3.5 text inference (supports __MESSAGES_JSON__) → ShowText
+│   └── qwen35_vision.json          # Qwen3.5 vision inference (supports __MESSAGES_JSON__) → ShowText
 ├── data/
 │   └── memory/               # JSON memory store (auto-created)
+├── .streamlit/config.toml    # Streamlit defaults (0.0.0.0:8501, headless)
 ├── config.py
 ├── main.py
+├── streamlit_app.py          # Streamlit multi-turn chat UI (http://0.0.0.0:8501)
 └── examples/
     └── demo.py
 ```
@@ -342,6 +386,29 @@ python main.py --prompt "Draw a parking lot with 5 red cars, 3 blue cars, and 2 
 python -m examples.demo
 ```
 
+## Web UI
+
+本仓库自带一个聊天式 Web UI，支持 **多轮图片编辑**。每一轮可以把上一轮的输出当作源图，从而迭代精修（"再给它加个红蝴蝶结"、"把背景调暖一点"……）。对话历史写入 `MemoryStore`，并且会作为完整的 OpenAI 风格 `messages` 列表通过 `__MESSAGES_JSON__` 工作流 token 透传给 Qwen3.5，所以 LLM 看到的是真正的多轮上下文，而不是只有最新一轮。
+
+在仓库根目录运行：
+
+```bash
+streamlit run streamlit_app.py
+```
+
+默认配置在 `.streamlit/config.toml` 里（监听 `0.0.0.0:8501`、headless、关闭使用统计）。需要临时覆盖时，可加 `--server.address 127.0.0.1 --server.port 8501`。
+
+侧边栏可调：用户 ID、最大反馈轮数、seed、steps、CFG，以及 **"Use previous output as source"** 开关（默认开 —— 想让每轮独立就把这个关掉）。
+
+## 多轮对话支持
+
+Qwen3.5 后端在 LLM 层面原生支持多轮对话，分两层：
+
+1. **自定义节点** —— `Qwen35Persistent` 增加了可选的 `messages_json` 字符串输入（JSON 编码的 OpenAI 风格消息列表）。非空时它会覆盖 `system_prompt` + `user_prompt`，原样发给 llama-server 的 `/v1/chat/completions`。
+2. **`QwenClient`** —— `chat_messages()`（纯文本）和 `chat_messages_sync()`（视觉）通过 `__MESSAGES_JSON__` 替换 token 把消息列表注入 `workflows/qwen35_text.json` / `qwen35_vision.json`。token 为空时回退到旧的单轮 `(system, user)` 调用，已有的 planner / grounding 代码完全不受影响。
+
+上下文预算：llama-server 默认 `-c 8192`。带图的多轮（一张 1440×1920 图 ≈ 2700 token）很快就会爆，如果出现截断，把 `.env` 里的 `QWEN35_CTX` 调到 16k+。
+
 ## 项目结构
 
 ```
@@ -364,12 +431,14 @@ qwen-image-agent/
 ├── workflows/
 │   ├── qwen_image_edit.json        # 单图 Qwen-Image-Edit 2511 + Lightning 4 步
 │   ├── qwen_image_edit_multi.json  # 多图（TextEncodeQwenImageEditPlus）
-│   ├── qwen35_text.json            # Qwen3.5 文本推理 → ShowText
-│   └── qwen35_vision.json          # Qwen3.5 视觉推理 → ShowText
+│   ├── qwen35_text.json            # Qwen3.5 文本推理（支持 __MESSAGES_JSON__）→ ShowText
+│   └── qwen35_vision.json          # Qwen3.5 视觉推理（支持 __MESSAGES_JSON__）→ ShowText
 ├── data/
 │   └── memory/               # JSON 记忆存储（自动创建）
+├── .streamlit/config.toml    # Streamlit 默认配置（0.0.0.0:8501、headless）
 ├── config.py
 ├── main.py
+├── streamlit_app.py          # Streamlit 多轮聊天 UI（http://0.0.0.0:8501）
 └── examples/
     └── demo.py
 ```

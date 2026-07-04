@@ -9,7 +9,8 @@
       "top_p": "__TOP_P__",
       "top_k": "__TOP_K__",
       "repeat_penalty": "__REPEAT_PENALTY__",
-      "enable_thinking": false
+      "enable_thinking": false,
+      "messages_json": "__MESSAGES_JSON__"
     }
   },
   "2": {

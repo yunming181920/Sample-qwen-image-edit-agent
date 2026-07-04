@@ -16,6 +16,7 @@
       "top_k": "__TOP_K__",
       "repeat_penalty": "__REPEAT_PENALTY__",
       "enable_thinking": false,
+      "messages_json": "__MESSAGES_JSON__",
       "image": ["0", 0]
     }
   },
