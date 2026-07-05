@@ -12,22 +12,23 @@ A reproduction-in-spirit of [Qwen-Image-Agent (Zhang et al., 2026)](https://arxi
 
 The agent treats the user request as *partial context* and progressively builds the full *generation context* through **Context-Aware Planning** + **Context Grounding**, before handing off to a renderer.
 
-**Single machine, two sibling processes**: text reasoning, multimodal reasoning, and image generation all run locally — no external API keys required.
+**Single ComfyUI process**: text reasoning, multimodal reasoning, and image generation all run in-process under ComfyUI — no external API keys, no LLM subprocess.
 
 ## Architecture
 
-Two sibling processes share the machine:
+Everything lives inside ComfyUI:
 
 | Component | Role | Lifetime |
 |---|---|---|
-| ComfyUI process | Hosts Qwen-Image-Edit 2511 FP8 + Lightning 4-step LoRA, plus the `Qwen35Persistent` HTTP forwarder | Long-running server |
-| Agent process (`main.py` / `streamlit_app.py`) | Owns `llama-server` (Qwen3.5 LLM + VLM) as a subprocess via `agent/vlm_server.py` | Spawned on first call; **kept resident** in CPU mode |
+| ComfyUI process | Hosts Qwen-Image-Edit 2511 FP8 + Lightning 4-step LoRA **and** Qwen3.5-4B (BF16) loaded in-process via transformers | Long-running server |
+| Agent process (`main.py` / `streamlit_app.py`) | Drives ComfyUI via HTTP; tells it when to flip Qwen3.5 between GPU and CPU RAM | Per-session |
 
-**Default mode is CPU inference** (`QWEN35_NGL=0`): the Qwen3.5-9B Q4_K_M GGUF is decoded entirely on the CPU. It uses **zero VRAM**, so it coexists with the diffusion model without any orchestration. Inference is slower than GPU (~50-150 ms/token, vs ~10-30 ms/token on GPU), but there's no cold-start tax, no respawn between calls, and no risk of VRAM OOM.
+**VRAM sharing via real offload, not subprocess swap.** The Qwen3.5-4B model is held by ComfyUI as a torch `nn.Module`. Around each LLM call, the agent posts two HTTP routes to ComfyUI:
 
-Optional GPU mode (`QWEN35_NGL=99`): put layers on the GPU. Then enable the symmetric offload flags so the LLM and diffusion model don't fight for VRAM:
-- `QWEN35_FREE_COMFYUI_BEFORE_CALL=1` — POST ComfyUI `/free` before each LLM call so the diffusion model unloads.
-- `QWEN35_OFFLOAD_AFTER_CALL=1` — kill llama-server after each call so the next render has full VRAM. Each call pays a ~30-60 s disk→VRAM reload tax.
+- `POST /qwen35_native/to_cuda` — promote weights CPU→GPU (or lazy-load on first call, ~30s one-time; ~3s PCIe transfer thereafter).
+- `POST /qwen35_native/to_cpu` — demote back to CPU RAM after the call, freeing VRAM for the diffusion model.
+
+A 16 GB GPU cannot host both the LLM (~9 GB BF16) and Qwen-Image-Edit (~12 GB) simultaneously, so the agent also calls `POST /aris/free_soft` before `/to_cuda` to soft-offload the diffusion model (model objects stay cached, just moved to CPU). Round-trip overhead is ~6s, vs the 30-60s disk reload the previous kill+respawn approach paid.
 
 ## Pipeline
 
@@ -51,20 +52,20 @@ UserContext (text + optional reference images)
   └─ 5. Generation-level Planning    multi-image allocation (hook for future)
 ```
 
-All LLM/VLM calls (planning, grounding, feedback) go through `QwenClient` → ComfyUI HTTP → `Qwen35Persistent` node → `llama-server` subprocess (owned by the agent). The agent starts/stops `llama-server` around each call so VRAM is freed for image generation. Image generation goes through ComfyUI's standard `KSampler` path.
+All LLM/VLM calls (planning, grounding, feedback) go through `QwenClient` → ComfyUI HTTP → `Qwen35Native` node → in-process Qwen3.5-4B. The agent toggles the model between GPU and CPU RAM around each call via the `/qwen35_native/to_{cpu,cuda}` HTTP routes. Image generation goes through ComfyUI's standard `KSampler` path.
 
 ## What works end-to-end
 
 | Module | Backend | Status |
 |---|---|---|
-| Information-level Planning | ComfyUI (Qwen35Persistent → llama-server) | ✅ |
-| Content-level Planning | ComfyUI (Qwen35Persistent) | ✅ |
+| Information-level Planning | ComfyUI (Qwen35Native → in-process Qwen3.5) | ✅ |
+| Content-level Planning | ComfyUI (Qwen35Native) | ✅ |
 | Web Search grounding | DuckDuckGo + Bing fallback, Qwen3.5 summary | ✅ |
-| Reason (commonsense / logical) | ComfyUI (Qwen35Persistent) | ✅ |
-| Reason (visual) | ComfyUI (Qwen35Persistent, vision workflow) | ✅ |
+| Reason (commonsense / logical) | ComfyUI (Qwen35Native) | ✅ |
+| Reason (visual) | ComfyUI (Qwen35Native, vision workflow) | ✅ |
 | Memory (text-only) | JSON store | ✅ |
 | Generation | ComfyUI + Qwen-Image-Edit 2511 FP8 + Lightning 4-step LoRA | ✅ |
-| Feedback loop | ComfyUI (Qwen35Persistent vision eval) | ✅ |
+| Feedback loop | ComfyUI (Qwen35Native vision eval, reference images attached) | ✅ |
 | Image Search rerank | Per-image Qwen3.5 scoring (ComfyUI vision workflow) | ✅ |
 | Multi-image edit | ComfyUI `qwen_image_edit_multi.json` + web-searched refs | ✅ |
 
@@ -73,41 +74,38 @@ All LLM/VLM calls (planning, grounding, feedback) go through `QwenClient` → Co
 ```bash
 pip install -r requirements.txt
 cp .env.example .env
-# Set QWEN35_MODEL / QWEN35_MMPROJ to point at your GGUF files (defaults match
-# the layout below).
+# Set COMFYUI_ENDPOINT to point at your ComfyUI server (default http://localhost:8188).
 ```
 
 ### ComfyUI dependencies
 
-1. **ComfyUI** itself running on `COMFYUI_ENDPOINT` (default `http://localhost:8188`). Run ComfyUI from this project directory so `python-dotenv` picks up `.env` — ComfyUI only needs `QWEN35_HOST` / `QWEN35_PORT` to know where `llama-server` lives.
+1. **ComfyUI** itself running on `COMFYUI_ENDPOINT` (default `http://localhost:8188`). Recent ComfyUI with `--async-offload` and `--enable-dynamic-vram` is recommended — the `/aris/free_soft` route used for VRAM arbitration comes from the async-offload feature.
 2. **Qwen-Image-Edit 2511 FP8** in `models/diffusion_models/`, plus a Qwen3-4B FP8 text encoder in `models/text_encoders/`, the Qwen-Image VAE in `models/vae/`, and a 4-step Lightning LoRA in `models/loras/`. Filenames are configured in `workflows/qwen_image_edit.json`.
-3. **Qwen3.5-9B GGUF** + `mmproj-BF16.gguf` projector in `models/LLM/Qwen3.5-9B-GGUF/`.
-4. **Qwen35Persistent custom node** — symlink from this repo into ComfyUI:
+3. **Qwen3.5-4B (BF16)** HuggingFace checkpoint in `models/LLM/Qwen3.5-4B/` — needs `config.json`, `*.safetensors` (sharded OK), `tokenizer.json`, `preprocessor_config.json`, `chat_template.jinja`. The manager loads via `transformers.AutoModelForImageTextToText` with `dtype=bfloat16`.
+4. **Qwen35Native custom node** — symlink from this repo into ComfyUI:
 
    ```bash
-   ln -s /home/user/github/qwen-image-agent/comfyui_nodes/qwen35_persistent \
-         /home/user/github/ComfyUI/custom_nodes/qwen35_persistent
+   ln -s /home/user/github/qwen-image-agent/comfyui_nodes/qwen35_native \
+         /home/user/github/ComfyUI/custom_nodes/qwen35_native
    ```
 
-   Restart ComfyUI and verify:
+   Restart ComfyUI and verify the HTTP routes registered:
 
    ```bash
-   curl -s http://localhost:8188/object_info/Qwen35Persistent | head
+   curl -s http://localhost:8188/qwen35_native/state
+   # -> {"loaded": false, "device": null, "model_dir": "...Qwen3.5-4B"}
    ```
 
 5. **[ComfyUI-Custom-Scripts](https://github.com/pythongosssss/ComfyUI-Custom-Scripts)** (pysssss) — provides `ShowText|pysssss` to surface text output via the history API.
-6. **`llama-server`** binary built from llama.cpp source with HIP/ROCm (for AMD GPUs) or CUDA (for NVIDIA). Set `QWEN35_LLBIN` to its absolute path. This binary is spawned by the **agent** process, not ComfyUI.
 
-### Supported Qwen3.5 models
+### Choosing a Qwen3.5 checkpoint
 
-Any Qwen3.5 GGUF works — point `QWEN35_MODEL` at it. Smaller models fit more comfortably alongside the image model on 16 GB GPUs:
+The default `Qwen3.5-4B` BF16 (~9 GB) is what this repo is tested against. Other sizes work by setting `QWEN35_NATIVE_MODEL_DIR` to the checkpoint directory:
 
-- `Qwen3.5-0.8B` (~2 GB FP16)
-- `Qwen3.5-2B` (~5 GB FP16)
-- `Qwen3.5-4B` (~9 GB FP16) — recommended if 9B is tight
-- `Qwen3.5-9B` (~20 GB FP16, ~7 GB at 4-bit) — default, best quality
+- `Qwen3.5-4B` (BF16 ~9 GB) — default; pairs cleanly with the diffusion model on 16 GB GPUs via offload.
+- `Qwen3.5-9B` (BF16 ~18 GB, or FP8 ~12 GB) — better quality; needs ≥24 GB VRAM for comfortable offload, or pair with a smaller diffusion checkpoint.
 
-The agent process reads all `QWEN35_*` env vars when spawning `llama-server`; ComfyUI reads only `QWEN35_HOST` / `QWEN35_PORT` to forward HTTP calls. Both processes must agree on those two — run them from the same directory (or symlink `.env`) so they see the same values.
+The model is loaded **inside ComfyUI's process** (no separate LLM server). Offload means `model.to('cpu')` / `model.to('cuda')` — weights stay resident in process memory across turns, only migrating between RAM and VRAM as the agent requests.
 
 ## Usage
 
@@ -171,37 +169,36 @@ want each prompt to stand alone).
 
 The Qwen3.5 backend supports multi-turn chat at the LLM level. Two layers:
 
-1. **Custom node** — `Qwen35Persistent` accepts an optional `messages_json`
+1. **Custom node** — `Qwen35Native` accepts an optional `messages_json`
    STRING input (JSON-encoded OpenAI-style messages list). When non-empty,
-   it overrides `system_prompt` + `user_prompt` and is sent straight to
-   llama-server's `/v1/chat/completions`.
+   it overrides `system_prompt` + `user_prompt` and is fed straight to
+   `processor.apply_chat_template(...)` before generation.
 2. **`QwenClient`** — `chat_messages()` (text-only) and `chat_messages_sync()`
    (vision) inject the messages list via the `__MESSAGES_JSON__` substitution
    token in `workflows/qwen35_text.json` / `qwen35_vision.json`. Empty token
    falls back to the legacy single-turn `(system, user)` pair, so existing
    planner/grounding code keeps working unchanged.
 
-Context budget: llama-server runs with `-c 8192` by default. Multi-turn
-chats with vision (each image is ~2700 tokens at 1440×1920) blow through
-this fast — raise `QWEN35_CTX` in `.env` if you see truncation.
+Context budget: Qwen3.5 supports up to 262k tokens (`max_position_embeddings`)
+— in practice agent turns stay well under this. The expensive part is vision
+(each 1440×1920 image ≈ 2700 tokens), so multi-turn chats with many uploaded
+images still add up; the offload round-trip (~6s) is the per-call floor.
 
 ## Project layout
 
 ```
 qwen-image-agent/
 ├── comfyui_nodes/
-│   └── qwen35_persistent/    # ComfyUI custom node (symlink into ComfyUI/custom_nodes/)
-│       ├── __init__.py
-│       ├── server.py         # Qwen35HTTPClient: pure HTTP forwarder to llama-server
-│       ├── node.py           # Qwen35Persistent ComfyUI node
-│       └── README.md
+│   └── qwen35_native/        # ComfyUI custom node (symlink into ComfyUI/custom_nodes/)
+│       ├── __init__.py       # HTTP routes: /qwen35_native/{state,to_cpu,to_cuda,unload}
+│       ├── manager.py        # Qwen35Manager: in-process transformers model + offload
+│       └── node.py           # Qwen35Native ComfyUI node
 ├── agent/
 │   ├── core.py               # QwenImageAgent orchestrator
 │   ├── state.py              # UserContext / GenerationContext / Trajectory
 │   ├── planner.py            # Information / Content / Generation level planning
 │   ├── grounding.py          # Reason / Search / Memory / Feedback grounding
-│   ├── qwen_client.py        # Qwen3.5 (text + vision) via ComfyUI HTTP → Qwen35Persistent → llama-server
-│   ├── vlm_server.py         # VLMServer: agent-owned llama-server subprocess
+│   ├── qwen_client.py        # Qwen3.5 (text + vision) via ComfyUI HTTP → Qwen35Native
 │   ├── comfyui_client.py     # ComfyUI HTTP client (image gen + text workflows)
 │   ├── web_search.py         # DuckDuckGo + Bing fallback wrapper
 │   └── memory_store.py       # Persistent text memory
@@ -210,6 +207,7 @@ qwen-image-agent/
 │   ├── qwen_image_edit_multi.json  # Multi-image (TextEncodeQwenImageEditPlus)
 │   ├── qwen35_text.json            # Qwen3.5 text inference (supports __MESSAGES_JSON__) → ShowText
 │   └── qwen35_vision.json          # Qwen3.5 vision inference (supports __MESSAGES_JSON__) → ShowText
+├── tests/                    # e2e tests through ComfyUI + multi-turn offload + agent smoke
 ├── data/
 │   └── memory/               # JSON memory store (auto-created)
 ├── .streamlit/config.toml    # Streamlit defaults (0.0.0.0:8501, headless)
@@ -240,7 +238,7 @@ All search runs **locally** — there is no cloud search API call. See `agent/we
 
 | Paper | This repo |
 |---|---|
-| MLLM = GPT-5.5-0424 (cloud API) | Qwen3.5-9B GGUF via agent-owned `llama-server` subprocess (fully local) |
+| MLLM = GPT-5.5-0424 (cloud API) | Qwen3.5-4B (BF16) loaded in-process inside ComfyUI via transformers (fully local) |
 | Google Search API + Jina | DuckDuckGo + Bing fallback (no API key needed) |
 | Qwen-Image-2.0 backbone | Qwen-Image-Edit 2511 FP8 + Lightning 4-step LoRA |
 | Multimodal memory retriever | Text-only JSON memory |
@@ -260,22 +258,23 @@ MIT.
 
 该智能体把用户请求视为*部分上下文*，通过**上下文感知规划（Context-Aware Planning）**与**上下文锚定（Context Grounding）**逐步构建出完整的*生成上下文*，最后再交给渲染器处理。
 
-**单机、两个平级进程**：文本推理、多模态推理与图像生成全部在本地完成，无需任何外部 API 密钥。
+**单一 ComfyUI 进程**：文本推理、多模态推理与图像生成全部跑在 ComfyUI 进程内，无需任何外部 API 密钥，也没有 LLM 子进程。
 
 ## 架构
 
-两个平级进程共享这台机器：
+所有组件都在 ComfyUI 进程内：
 
 | 组件 | 作用 | 生命周期 |
 |---|---|---|
-| ComfyUI 进程 | 承载 Qwen-Image-Edit 2511 FP8 + Lightning 4 步 LoRA，以及 `Qwen35Persistent` HTTP 转发节点 | 长期运行 |
-| Agent 进程（`main.py` / `streamlit_app.py`） | 通过 `agent/vlm_server.py` 把 `llama-server`（Qwen3.5 LLM + VLM）作为子进程拉起 | 首次调用 spawn；**CPU 模式下常驻** |
+| ComfyUI 进程 | 承载 Qwen-Image-Edit 2511 FP8 + Lightning 4 步 LoRA，**同时**用 transformers 在进程内加载 Qwen3.5-4B (BF16) | 长期运行 |
+| Agent 进程（`main.py` / `streamlit_app.py`） | 通过 HTTP 驱动 ComfyUI；告诉它何时把 Qwen3.5 在 GPU 与 CPU RAM 之间切换 | 每会话 |
 
-**默认走 CPU 推理**（`QWEN35_NGL=0`）：Qwen3.5-9B Q4_K_M GGUF 完全在 CPU 上解码，**不占 VRAM**，因此跟 diffusion 模型和平共处，不需要任何调度。推理比 GPU 慢（~50-150 ms/token，GPU ~10-30 ms/token），但没有冷启动税、不在调用之间 respawn、也不会 VRAM OOM。
+**靠真正的 offload 共享 VRAM，不是子进程 swap。** Qwen3.5-4B 是被 ComfyUI 持有的 torch `nn.Module`。每次 LLM 调用前后，agent 给 ComfyUI 发两个 HTTP：
 
-可选 GPU 模式（`QWEN35_NGL=99`）：把 layer 放到 GPU。此时打开对称 offload 避免 OOM：
-- `QWEN35_FREE_COMFYUI_BEFORE_CALL=1` —— 每次 LLM 调用前 POST ComfyUI `/free` 把 diffusion 模型卸掉
-- `QWEN35_OFFLOAD_AFTER_CALL=1` —— 每次 LLM 调用后 kill llama-server，让下次 render 有完整 VRAM。每次调用承受 ~30-60 秒 disk→VRAM 重载。
+- `POST /qwen35_native/to_cuda` —— 把权重从 CPU RAM 移到 GPU（首次会触发懒加载，约 30 秒一次性开销；之后约 3 秒 PCIe 传输）。
+- `POST /qwen35_native/to_cpu` —— 调用结束把权重移回 CPU RAM，把 VRAM 让给 diffusion 模型。
+
+16 GB 显卡装不下 LLM（BF16 ~9 GB）和 Qwen-Image-Edit（~12 GB）共存，所以 agent 在 `/to_cuda` 之前还会 POST `/aris/free_soft` 把 diffusion 模型软卸载（模型对象保留在缓存里，只是搬到 CPU）。一个来回约 6 秒，比之前 kill+respawn 的 30-60 秒重载税低一个量级。
 
 ## 流水线
 
@@ -299,20 +298,20 @@ UserContext（文本 + 可选参考图像）
   └─ 5. 生成层规划（Generation-level Planning）    多图分配（为未来预留的接口）
 ```
 
-所有 LLM/VLM 调用（规划、锚定、反馈）都经由 `QwenClient` → ComfyUI HTTP → `Qwen35Persistent` 节点 → `llama-server` 子进程（由 agent 拥有）完成。Agent 会在每次调用前后启动/停止 `llama-server`，从而把 VRAM 让给图像生成。图像生成则通过 ComfyUI 标准的 `KSampler` 路径完成。
+所有 LLM/VLM 调用（规划、锚定、反馈）都经由 `QwenClient` → ComfyUI HTTP → `Qwen35Native` 节点 → 进程内的 Qwen3.5-4B 完成。Agent 通过 `/qwen35_native/to_{cpu,cuda}` HTTP 路由在每次调用前后切换模型的显存/CPU RAM 位置。图像生成则通过 ComfyUI 标准的 `KSampler` 路径完成。
 
 ## 端到端可用的功能
 
 | 模块 | 后端 | 状态 |
 |---|---|---|
-| 信息层规划 | ComfyUI（Qwen35Persistent → llama-server） | ✅ |
-| 内容层规划 | ComfyUI（Qwen35Persistent） | ✅ |
+| 信息层规划 | ComfyUI（Qwen35Native → 进程内 Qwen3.5） | ✅ |
+| 内容层规划 | ComfyUI（Qwen35Native） | ✅ |
 | 网页搜索锚定 | DuckDuckGo + Bing 兜底 + Qwen3.5 摘要 | ✅ |
-| 推理（常识 / 逻辑） | ComfyUI（Qwen35Persistent） | ✅ |
-| 推理（视觉） | ComfyUI（Qwen35Persistent，视觉工作流） | ✅ |
+| 推理（常识 / 逻辑） | ComfyUI（Qwen35Native） | ✅ |
+| 推理（视觉） | ComfyUI（Qwen35Native，视觉工作流） | ✅ |
 | 记忆（纯文本） | JSON 存储 | ✅ |
 | 生成 | ComfyUI + Qwen-Image-Edit 2511 FP8 + Lightning 4 步 LoRA | ✅ |
-| 反馈回路 | ComfyUI（Qwen35Persistent 视觉评估） | ✅ |
+| 反馈回路 | ComfyUI（Qwen35Native 视觉评估，附参考图） | ✅ |
 | 图像搜索重排 | 逐图 Qwen3.5 打分（ComfyUI 视觉工作流） | ✅ |
 | 多图编辑 | ComfyUI `qwen_image_edit_multi.json` + 网页搜索参考图 | ✅ |
 
@@ -321,41 +320,38 @@ UserContext（文本 + 可选参考图像）
 ```bash
 pip install -r requirements.txt
 cp .env.example .env
-# 将 QWEN35_MODEL / QWEN35_MMPROJ 指向你的 GGUF 文件
-# （默认值与下文目录结构一致）。
+# 将 COMFYUI_ENDPOINT 指向你的 ComfyUI 服务器（默认 http://localhost:8188）。
 ```
 
 ### ComfyUI 依赖
 
-1. **ComfyUI 本体**，运行在 `COMFYUI_ENDPOINT`（默认 `http://localhost:8188`）。请从本项目目录启动 ComfyUI，以便 `python-dotenv` 能加载 `.env` —— ComfyUI 只需要 `QWEN35_HOST` / `QWEN35_PORT` 来知道 `llama-server` 在哪。
+1. **ComfyUI 本体**，运行在 `COMFYUI_ENDPOINT`（默认 `http://localhost:8188`）。建议使用支持 `--async-offload` 与 `--enable-dynamic-vram` 的较新版本 ComfyUI —— VRAM 调度用的 `/aris/free_soft` 路由来自 async-offload 特性。
 2. **Qwen-Image-Edit 2511 FP8** 放入 `models/diffusion_models/`；此外还需将 Qwen3-4B FP8 文本编码器放入 `models/text_encoders/`、Qwen-Image 的 VAE 放入 `models/vae/`、4 步 Lightning LoRA 放入 `models/loras/`。文件名在 `workflows/qwen_image_edit.json` 中配置。
-3. **Qwen3.5-9B GGUF** 与 `mmproj-BF16.gguf` 投影器放入 `models/LLM/Qwen3.5-9B-GGUF/`。
-4. **Qwen35Persistent 自定义节点** —— 从本仓库软链接到 ComfyUI：
+3. **Qwen3.5-4B (BF16)** HuggingFace 权重放入 `models/LLM/Qwen3.5-4B/` —— 需要 `config.json`、`*.safetensors`（分片也行）、`tokenizer.json`、`preprocessor_config.json`、`chat_template.jinja`。Manager 通过 `transformers.AutoModelForImageTextToText` 加载，`dtype=bfloat16`。
+4. **Qwen35Native 自定义节点** —— 从本仓库软链接到 ComfyUI：
 
    ```bash
-   ln -s /home/user/github/qwen-image-agent/comfyui_nodes/qwen35_persistent \
-         /home/user/github/ComfyUI/custom_nodes/qwen35_persistent
+   ln -s /home/user/github/qwen-image-agent/comfyui_nodes/qwen35_native \
+         /home/user/github/ComfyUI/custom_nodes/qwen35_native
    ```
 
-   重启 ComfyUI 并验证：
+   重启 ComfyUI 并验证 HTTP 路由已注册：
 
    ```bash
-   curl -s http://localhost:8188/object_info/Qwen35Persistent | head
+   curl -s http://localhost:8188/qwen35_native/state
+   # -> {"loaded": false, "device": null, "model_dir": "...Qwen3.5-4B"}
    ```
 
 5. **[ComfyUI-Custom-Scripts](https://github.com/pythongosssss/ComfyUI-Custom-Scripts)**（pysssss）—— 提供 `ShowText|pysssss` 节点，用于通过 history API 输出文本结果。
-6. **`llama-server`** 二进制文件，需用 HIP/ROCm（AMD 显卡）或 CUDA（NVIDIA 显卡）从 llama.cpp 源码编译。将其绝对路径设置到 `QWEN35_LLBIN`。这个二进制由 **agent 进程** spawn，而不是 ComfyUI。
 
-### 支持的 Qwen3.5 模型
+### 选择 Qwen3.5 权重
 
-任意 Qwen3.5 GGUF 都可用 —— 把 `QWEN35_MODEL` 指向它即可。在 16 GB 显存上，较小的模型与图像模型共存时更宽裕：
+默认的 `Qwen3.5-4B` BF16（~9 GB）是本仓库测试通过的版本。其他大小也可用，把 `QWEN35_NATIVE_MODEL_DIR` 指向对应的 checkpoint 目录即可：
 
-- `Qwen3.5-0.8B`（FP16 约 2 GB）
-- `Qwen3.5-2B`（FP16 约 5 GB）
-- `Qwen3.5-4B`（FP16 约 9 GB）—— 当 9B 显存吃紧时推荐
-- `Qwen3.5-9B`（FP16 约 20 GB，4-bit 约 7 GB）—— 默认，质量最佳
+- `Qwen3.5-4B`（BF16 ~9 GB）—— 默认；在 16 GB 显卡上靠 offload 与 diffusion 模型搭配得很好。
+- `Qwen3.5-9B`（BF16 ~18 GB，或 FP8 ~12 GB）—— 质量更好；≥24 GB 显存才能舒服地 offload，或搭配更小的 diffusion checkpoint。
 
-Agent 进程在 spawn `llama-server` 时读取所有 `QWEN35_*` 变量；ComfyUI 只读 `QWEN35_HOST` / `QWEN35_PORT` 用于 HTTP 转发。两个进程必须就这两个变量达成一致 —— 从同一目录启动（或软链接 `.env`）即可保证。
+模型**完全在 ComfyUI 进程内加载**（不存在独立的 LLM 服务器）。所谓 offload 就是 `model.to('cpu')` / `model.to('cuda')` —— 权重在进程内存里常驻，只在 agent 请求时于 RAM 与 VRAM 之间迁移。
 
 ## 用法
 
@@ -409,28 +405,26 @@ streamlit run streamlit_app.py
 
 Qwen3.5 后端在 LLM 层面原生支持多轮对话，分两层：
 
-1. **自定义节点** —— `Qwen35Persistent` 增加了可选的 `messages_json` 字符串输入（JSON 编码的 OpenAI 风格消息列表）。非空时它会覆盖 `system_prompt` + `user_prompt`，原样发给 llama-server 的 `/v1/chat/completions`。
+1. **自定义节点** —— `Qwen35Native` 增加了可选的 `messages_json` 字符串输入（JSON 编码的 OpenAI 风格消息列表）。非空时它会覆盖 `system_prompt` + `user_prompt`，原样喂给 `processor.apply_chat_template(...)` 后再生成。
 2. **`QwenClient`** —— `chat_messages()`（纯文本）和 `chat_messages_sync()`（视觉）通过 `__MESSAGES_JSON__` 替换 token 把消息列表注入 `workflows/qwen35_text.json` / `qwen35_vision.json`。token 为空时回退到旧的单轮 `(system, user)` 调用，已有的 planner / grounding 代码完全不受影响。
 
-上下文预算：llama-server 默认 `-c 8192`。带图的多轮（一张 1440×1920 图 ≈ 2700 token）很快就会爆，如果出现截断，把 `.env` 里的 `QWEN35_CTX` 调到 16k+。
+上下文预算：Qwen3.5 支持最多 262k token（`max_position_embeddings`），实际上 agent 单轮远到不了这个上限。真正贵的是视觉（一张 1440×1920 图 ≈ 2700 token），所以带很多上传图的多轮对话还是会累加；每次调用的最低开销是 offload 来回的 ~6 秒。
 
 ## 项目结构
 
 ```
 qwen-image-agent/
 ├── comfyui_nodes/
-│   └── qwen35_persistent/    # ComfyUI 自定义节点（软链接进 ComfyUI/custom_nodes/）
-│       ├── __init__.py
-│       ├── server.py         # Qwen35HTTPClient：纯 HTTP 转发到 llama-server
-│       ├── node.py           # Qwen35Persistent ComfyUI 节点
-│       └── README.md
+│   └── qwen35_native/        # ComfyUI 自定义节点（软链接进 ComfyUI/custom_nodes/）
+│       ├── __init__.py       # HTTP 路由：/qwen35_native/{state,to_cpu,to_cuda,unload}
+│       ├── manager.py        # Qwen35Manager：进程内 transformers 模型 + offload
+│       └── node.py           # Qwen35Native ComfyUI 节点
 ├── agent/
 │   ├── core.py               # QwenImageAgent 编排器
 │   ├── state.py              # UserContext / GenerationContext / Trajectory
 │   ├── planner.py            # 信息层 / 内容层 / 生成层规划
 │   ├── grounding.py          # 推理 / 搜索 / 记忆 / 反馈锚定
-│   ├── qwen_client.py        # 经 ComfyUI HTTP 调 Qwen3.5；每次调用挂 VLMServer 生命周期
-│   ├── vlm_server.py         # VLMServer：agent 拥有的 llama-server 子进程
+│   ├── qwen_client.py        # 经 ComfyUI HTTP 调 Qwen3.5；驱动 to_cpu/to_cuda offload
 │   ├── comfyui_client.py     # ComfyUI HTTP 客户端（图像生成 + 文本工作流）
 │   ├── web_search.py         # DuckDuckGo + Bing 兜底封装
 │   └── memory_store.py       # 持久化文本记忆
@@ -439,6 +433,7 @@ qwen-image-agent/
 │   ├── qwen_image_edit_multi.json  # 多图（TextEncodeQwenImageEditPlus）
 │   ├── qwen35_text.json            # Qwen3.5 文本推理（支持 __MESSAGES_JSON__）→ ShowText
 │   └── qwen35_vision.json          # Qwen3.5 视觉推理（支持 __MESSAGES_JSON__）→ ShowText
+├── tests/                    # 通过 ComfyUI 的 e2e 测试 + 多轮 offload + agent 冒烟测试
 ├── data/
 │   └── memory/               # JSON 记忆存储（自动创建）
 ├── .streamlit/config.toml    # Streamlit 默认配置（0.0.0.0:8501、headless）
@@ -469,7 +464,7 @@ qwen-image-agent/
 
 | 论文 | 本仓库 |
 |---|---|
-| MLLM = GPT-5.5-0424（云端 API） | agent 拥有的 `llama-server` 子进程跑 Qwen3.5-9B GGUF（完全本地） |
+| MLLM = GPT-5.5-0424（云端 API） | 通过 transformers 在 ComfyUI 进程内加载 Qwen3.5-4B (BF16)（完全本地） |
 | Google Search API + Jina | DuckDuckGo + Bing 兜底（无需 API 密钥） |
 | Qwen-Image-2.0 主干 | Qwen-Image-Edit 2511 FP8 + Lightning 4 步 LoRA |
 | 多模态记忆检索器 | 纯文本 JSON 记忆 |
