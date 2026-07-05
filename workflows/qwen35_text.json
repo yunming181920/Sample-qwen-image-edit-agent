@@ -1,6 +1,6 @@
 {
   "1": {
-    "class_type": "Qwen35Persistent",
+    "class_type": "Qwen35Native",
     "inputs": {
       "system_prompt": "__SYSTEM__",
       "user_prompt": "__USER__",

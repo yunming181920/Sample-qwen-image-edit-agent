@@ -1,29 +1,23 @@
-"""Unified Qwen3.5 client — routes text and vision calls through ComfyUI.
+"""Unified Qwen3.5 client — drives the in-process Qwen35Native ComfyUI node.
 
-Same call shapes so planner.py and grounding.py keep working unchanged.
-ComfyUI runs the Qwen35Persistent custom node (in
-comfyui_nodes/qwen35_persistent/) which forwards HTTP calls to a
-`llama-server` subprocess owned by THIS process via VLMServer
-(agent/vlm_server.py).
+The model lives inside the ComfyUI process (loaded via transformers — see
+comfyui_nodes/qwen35_native/). The agent tells ComfyUI when to move the
+weights between GPU and CPU RAM via two HTTP routes:
 
-CPU-only mode (default): `QWEN35_NGL=0` keeps the model entirely on CPU,
-so it uses zero VRAM and never contends with Qwen-Image-Edit. The llama-server
-subprocess is spawned lazily on first call and kept alive for the agent's
-lifetime — no offload, no respawn, no per-call cold-start tax. Inference is
-CPU-bound (~50-150 ms/token on a modern multi-core CPU).
+    POST /qwen35_native/to_cuda  — promote weights to GPU before an LLM call
+    POST /qwen35_native/to_cpu   — demote weights to CPU RAM after, freeing
+                                    VRAM for the diffusion model
 
-GPU mode (optional): set `QWEN35_NGL=99` to put layers on GPU. Then enable
-the symmetric offload so the LLM and diffusion model don't fight for VRAM:
-  - `QWEN35_FREE_COMFYUI_BEFORE_CALL=1` — POST ComfyUI /free before each
-    LLM call so the diffusion model unloads.
-  - `QWEN35_OFFLOAD_AFTER_CALL=1` — kill llama-server after each call so
-    the next render has full VRAM.
+This is real PyTorch-level offload (model.to('cpu') / model.to('cuda')) —
+the model object stays alive in process memory across turns, so the next
+call pays only the PCIe transfer cost (~3-5s for a 12GB FP8 model), not
+the 30-60s disk reload the previous llama-server kill+respawn approach did.
 
 Multi-turn: callers that maintain an OpenAI-style `messages` list (e.g. the
 Streamlit chat UI) can use `chat_messages()` / `chat_messages_sync()` — they
-pass the full conversation straight to llama-server via the
-`__MESSAGES_JSON__` substitution token. When `messages` is empty the call
-falls back to the legacy single-turn `system + user` shape.
+pass the full conversation straight to the node via the `__MESSAGES_JSON__`
+substitution token. When `messages` is empty the call falls back to the
+legacy single-turn `system + user` shape.
 """
 
 from __future__ import annotations
@@ -31,30 +25,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional, Sequence, Union
+from typing import Any, Optional, Sequence, Union
 
 from agent.comfyui_client import ComfyUIClient
-from agent.vlm_server import VLMServer
 from config import settings
 
 logger = logging.getLogger(__name__)
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None or raw == "":
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 ImageInput = Union[str, bytes, Path]
 
 
 class QwenClient:
-    """Qwen3.5 (LLM + VLM) via ComfyUI → Qwen35Persistent → llama-server."""
+    """Qwen3.5 (LLM + VLM) via ComfyUI → Qwen35Native node → in-process model."""
 
     def __init__(
         self,
@@ -73,29 +57,23 @@ class QwenClient:
         self.repeat_penalty = (
             repeat_penalty if repeat_penalty is not None else settings.llm_repeat_penalty
         )
-        self._vlm = VLMServer.instance()
-        # Only relevant in GPU mode (NGL>0). In CPU mode (NGL=0) the LLM uses
-        # no VRAM, so no orchestration is needed and these flags are no-ops.
-        self._free_comfyui_before_call = _env_bool(
-            "QWEN35_FREE_COMFYUI_BEFORE_CALL", True
-        )
 
-    @contextmanager
-    def _vlm_session(self) -> Iterator[None]:
-        """Spawn llama-server around each call; optionally free ComfyUI VRAM.
+    # ------------------------------------------------------------------
+    # Offload orchestration
+    # ------------------------------------------------------------------
 
-        In CPU mode (NGL=0) the LLM never touches VRAM, so neither side of
-        the orchestration has any effect — the model is kept resident and
-        the diffusion model isn't disturbed. In GPU mode (NGL>0) this is
-        what keeps the two models from OOM'ing each other.
+    def _vlm_session(self):
+        """Context manager: promote weights to GPU around each LLM call.
+
+        Before: ask the Qwen35Native manager to move its model to CUDA. The
+          manager lazy-loads on the first call (~30s one-time cost).
+        After: demote back to CPU RAM so the diffusion model has full VRAM.
+
+        Both calls are HTTP POSTs to ComfyUI. They block until the move is
+        done, so by the time the LLM workflow runs the model is resident
+        on GPU.
         """
-        if self._free_comfyui_before_call and self._vlm.ngl > 0:
-            _run_sync(self.comfyui.free_models())
-        self._vlm.ensure_running()
-        try:
-            yield
-        finally:
-            self._vlm.after_call()
+        return _OffloadSession(self.comfyui)
 
     # ------------------------------------------------------------------
     # Text-only
@@ -293,13 +271,52 @@ class QwenClient:
         }
 
 
+class _OffloadSession:
+    """Context manager that promotes Qwen3.5 to GPU on enter, demotes on exit.
+
+    Sequence on enter:
+      1. POST /aris/free_soft to ComfyUI — soft-offload every loaded
+         diffusion model (moves weights GPU→CPU, keeps model objects in
+         ComfyUI's cache). On a 16GB GPU the diffusion model (~12GB) and
+         Qwen3.5 (~12GB) cannot coexist; without this step /to_cuda OOMs.
+         The stock /free endpoint would also work but it drops models
+         entirely, forcing a multi-minute disk reload on the next render.
+      2. POST /qwen35_native/to_cuda — promote the LLM to GPU (lazy-loads
+         on first call, ~30s one-time cost; ~3s PCIe transfer thereafter).
+
+    Sequence on exit:
+      3. POST /qwen35_native/to_cpu — demote the LLM back to CPU RAM so the
+         next render has full VRAM again. ComfyUI will move the diffusion
+         model back to GPU on demand when the next render starts.
+    """
+
+    def __init__(self, comfyui: ComfyUIClient):
+        self.comfyui = comfyui
+
+    def __enter__(self) -> "_OffloadSession":
+        _run_sync(self._post("/aris/free_soft"))
+        _run_sync(self._post("/qwen35_native/to_cuda"))
+        return self
+
+    def __exit__(self, *exc) -> None:
+        _run_sync(self._post("/qwen35_native/to_cpu"))
+
+    async def _post(self, path: str) -> dict:
+        import httpx
+        url = f"{self.comfyui.endpoint}{path}"
+        async with httpx.AsyncClient(timeout=self.comfyui.timeout) as http:
+            r = await http.post(url)
+            r.raise_for_status()
+            return r.json()
+
+
 def _build_multi_image_vision_workflow(n: int) -> dict:
     """Build a ComfyUI workflow that loads `n` images and batches them.
 
     Layout:
       100..100+n-1   LoadImage (one per image; token __INPUT_IMAGE_<i>__)
       200..200+n-2   ImageBatch (chain: batch[i] = ImageBatch(batch[i-1] | load[i+1]))
-      1              Qwen35Persistent (image input <- last batch output)
+      1              Qwen35Native (image input <- last batch output)
       2              ShowText|pysssss
     """
     if n < 1:
@@ -333,7 +350,7 @@ def _build_multi_image_vision_workflow(n: int) -> dict:
         image_input = prev
 
     workflow["1"] = {
-        "class_type": "Qwen35Persistent",
+        "class_type": "Qwen35Native",
         "inputs": {
             "system_prompt": "__SYSTEM__",
             "user_prompt": "__USER__",
