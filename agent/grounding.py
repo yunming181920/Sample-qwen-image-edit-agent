@@ -557,9 +557,22 @@ Return JSON: {"checklist": [str, ...]}
 """
 
 EVAL_SYSTEM = """\
-You evaluate a generated image against a checklist. For each item, decide
-PASS or FAIL and give a one-line reason. Be strict about counts, exact text,
-and presence/absence.
+You evaluate a generated image against a checklist.
+
+The images you receive are organized as:
+  - The FIRST image is the GENERATED output (the one being judged).
+  - Subsequent images (if any) are the ORIGINAL references, in their
+    original order. When a checklist item mentions "image 1", "image 2",
+    "the reference outfit", "the attribute image", etc., it refers to
+    one of these references — NOT to the generated output.
+
+For each checklist item, decide PASS or FAIL by comparing the GENERATED
+output against the relevant reference. Be strict about counts, exact
+text, and presence/absence. Describe each reference image exactly as
+you observe it — do NOT guess what it contains.
+
+If a checklist item references an image that was not provided, mark it
+PASS with note "reference not provided — cannot evaluate".
 
 Return JSON: {"items": [{"item": str, "passed": bool, "note": str}]}
 """
@@ -599,6 +612,7 @@ class FeedbackGrounding:
         prompt: str,
         image_path: str,
         round_index: int,
+        reference_images: Optional[List[str]] = None,
     ) -> FeedbackContext:
         if not self.vlm.enabled:
             raise VLMNotConfigured("Feedback grounding requires VLM")
@@ -610,14 +624,48 @@ class FeedbackGrounding:
                 summary=f"no checklist produced ({err})" if err else "no checklist produced",
             )
 
+        # Filter reference_images to existing local paths only. URLs / missing
+        # files would either fail at the workflow side or silently be ignored
+        # by the VLM, neither of which helps the eval.
+        ref_paths: List[str] = []
+        for p in reference_images or []:
+            if not p:
+                continue
+            try:
+                if Path(p).exists():
+                    ref_paths.append(p)
+            except Exception:
+                continue
+
+        # Image order passed to the VLM: [GENERATED, ref1, ref2, ...].
+        # See EVAL_SYSTEM for how the model is told to interpret positions.
+        eval_images = [image_path] + ref_paths
+        if ref_paths:
+            ref_label = (
+                f"\n\nImages attached (in order):\n"
+                f"  - Position 1: GENERATED output (being judged).\n"
+                f"  - Positions 2..{1 + len(ref_paths)}: original references.\n"
+                f"Treat checklist mentions of \"image 1\", \"image 2\", "
+                f"\"reference outfit\", \"attribute image\", etc. as referring "
+                f"to these references (Position 2 = \"image 1\" in the "
+                f"checklist's numbering, Position 3 = \"image 2\", ...)."
+            )
+        else:
+            ref_label = (
+                "\n\nNo reference images attached. For any checklist item "
+                "that references an image the user provided, mark PASS "
+                "with note \"reference not provided\"."
+            )
+
         try:
             data = self.vlm.chat_json_sync(
                 system=EVAL_SYSTEM,
                 prompt=(
                     f"Generation prompt:\n\"\"\"{prompt}\"\"\"\n\n"
                     f"Checklist:\n" + "\n".join(f"- {c}" for c in checklist)
+                    + ref_label
                 ),
-                images=[image_path],
+                images=eval_images,
                 temperature=0.0,
                 max_tokens=600,
             )

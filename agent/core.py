@@ -166,6 +166,7 @@ class QwenImageAgent:
                         prompt=state.current_prompt,
                         image_path=last_image,
                         round_index=round_idx,
+                        reference_images=extra_refs,
                     )
                 except VLMNotConfigured:
                     logger.info("VLM not configured — stopping after first generation")
