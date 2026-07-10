@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.qwen_client import QwenClient
@@ -46,6 +47,23 @@ explicit question, and route it to exactly one of:
   - "memory"          if the answer likely appeared in earlier conversation history or
                       the user's stated preferences
   - "none"            if no missing context is needed for this request
+
+USER IMAGE CONTEXT (read this before routing):
+  - When "User-uploaded image descriptions" is provided (i.e., not "(none)"), the user
+    has supplied reference image(s) and the description tells you what is in them.
+    You do NOT see the pixels — the description is your only source of visual context.
+  - The user image supplies the SUBJECT. Do NOT raise image_search questions for
+    entities already visible in it. Example: if the description says "a photo of a pet
+    dog", do NOT image_search "what does a dog look like" — the renderer will use the
+    user's photo directly.
+  - Focus your questions on what is STILL missing: typically the ATTRIBUTE / STYLE /
+    EDIT direction (e.g., "which art style to apply", "what new background", "what new
+    outfit"), not subject identity.
+  - Use the description to write sharper, more targeted questions: "which Van Gogh
+    painting as the style reference?" beats "what does the user want?".
+  - If the description shows MULTIPLE distinct subjects, you may still need an
+    image_search for a named entity NOT present (e.g., user photo has a person, the
+    request asks to add "Gojo" — that's still an image_search for Gojo as ATTRIBUTE).
 
 For every image_search question you MUST also assign an `image_role`:
 
@@ -104,10 +122,32 @@ User request:
 \"\"\"{prompt}\"\"\"
 
 Reference images provided: {n_refs}
+User-uploaded image descriptions: {image_description}
 Conversation turn index: {turn}
 Recent user preferences from profile: {profile}
 
 Return the JSON object only.
+"""
+
+
+USER_IMAGE_DESCRIBE_SYSTEM = """\
+You briefly describe what is visible in the user-uploaded reference image(s) for an \
+image-editing agent. The description is fed to a downstream planner that does NOT see \
+the pixels, so be concrete.
+
+Focus on what matters for planning:
+  - Subject: who/what is in the image (person, character, animal, object, landscape). \
+If a named entity is recognizable (celebrity, known character, branded product), name it.
+  - Count and position: how many subjects and their arrangement.
+  - Distinguishing features: hair color, clothing, pose, expression, art style, \
+background — anything an edit might want preserved or changed.
+  - Literal text: quote any text visible in the image verbatim.
+
+Do NOT speculate about intent or mood. Be concrete and image-actionable.
+
+When multiple images are provided, label each one ("Image 1: ...", "Image 2: ...").
+
+Return a single short paragraph (<= 120 words total).
 """
 
 
@@ -117,10 +157,21 @@ class InformationPlanner:
 
     def plan(self, state: AgentState) -> List[ContextQuestion]:
         user_ctx = state.user_context
+
+        # VLM-describe user-uploaded reference images before planning. The
+        # planner LLM below is text-only at the call site — without this
+        # step, "redraw my photo in Van Gogh style" leaves the planner blind
+        # to whether the photo is a person, a landscape, or a still life,
+        # so it can't decide what's actually missing. The description (or
+        # an empty string) is fed both to the planner prompt and to the
+        # trajectory for debugging.
+        image_description = self._describe_user_images(user_ctx)
+
         profile = state.memory.user_profile
         user_text = INFO_PLANNING_USER_TMPL.format(
             prompt=user_ctx.prompt,
             n_refs=len(user_ctx.reference_images),
+            image_description=image_description or "(none)",
             turn=user_ctx.conversation_turn,
             profile=json.dumps(profile, ensure_ascii=False) or "(none)",
         )
@@ -156,11 +207,59 @@ class InformationPlanner:
         state.trajectory.add(
             action="information_planning",
             description=f"raised {len(questions)} context questions",
-            inputs={"user_prompt": user_ctx.prompt},
+            inputs={
+                "user_prompt": user_ctx.prompt,
+                "user_image_description": image_description,
+            },
             outputs={"questions": [q.__dict__ for q in questions]},
         )
         logger.info(f"Information-level plan: {len(questions)} questions")
         return questions
+
+    def _describe_user_images(self, user_ctx: UserContext) -> str:
+        """VLM-describe user-uploaded reference images so the text-only
+        planner LLM below has visual context. Returns "" when no usable
+        images exist or the VLM call fails — the planner treats "(none)"
+        as "no image context, plan from text alone".
+
+        Filters to local-file references only. URLs would need a separate
+        download step, and the rest of the pipeline (renderer, feedback
+        evaluator) also assumes local paths.
+        """
+        local_refs: List[str] = []
+        for r in user_ctx.reference_images or []:
+            if not r:
+                continue
+            if r.startswith(("http://", "https://")):
+                continue
+            if Path(r).exists():
+                local_refs.append(r)
+        if not local_refs:
+            return ""
+        if not self.llm.enabled:
+            logger.info("VLM disabled — skipping user image description for planner")
+            return ""
+        try:
+            text = self.llm.chat_sync(
+                system=USER_IMAGE_DESCRIBE_SYSTEM,
+                prompt=(
+                    f"User's edit request: {user_ctx.prompt}\n\n"
+                    f"Describe what is visible in the uploaded image(s) so the "
+                    f"planner can decide what context is still missing."
+                ),
+                images=local_refs,
+                temperature=0.1,
+                max_tokens=300,
+            ).strip()
+            if text:
+                logger.info(
+                    f"Described {len(local_refs)} user image(s) for planner: "
+                    f"{len(text)} chars"
+                )
+            return text
+        except Exception as e:
+            logger.warning(f"user image description failed: {e}")
+            return ""
 
 
 # =====================================================================
