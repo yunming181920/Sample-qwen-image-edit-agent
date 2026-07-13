@@ -36,7 +36,7 @@ from agent.grounding import (
 )
 from agent.memory_store import MemoryStore
 from agent.planner import ContentPlanner, GenerationPlanner, InformationPlanner
-from agent.qwen_client import QwenClient
+from agent.qwen_client import QwenClient, make_qwen_client
 from agent.state import (
     AgentState,
     ContextQuestion,
@@ -66,9 +66,10 @@ class QwenImageAgent:
         qwen: Optional[QwenClient] = None,
         comfyui: Optional[ComfyUIClient] = None,
         memory_store: Optional[MemoryStore] = None,
+        vlm_backend: Optional[str] = None,
     ):
         self.comfyui = comfyui or ComfyUIClient()
-        self.qwen = qwen or QwenClient(comfyui=self.comfyui)
+        self.qwen = qwen or make_qwen_client(vlm_backend, comfyui=self.comfyui)
         self.memory_store = memory_store or MemoryStore()
 
         # Planners — all share the same QwenClient.

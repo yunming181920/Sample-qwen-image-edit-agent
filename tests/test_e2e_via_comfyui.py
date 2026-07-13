@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO))
 
 import httpx  # noqa: E402
 
-from agent.qwen_client import QwenClient  # noqa: E402
+from agent.qwen_client import TransformersQwenClient as QwenClient  # noqa: E402
 
 COMFYUI = "http://127.0.0.1:8188"
 

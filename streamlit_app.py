@@ -13,14 +13,18 @@ Each chat turn:
     next turn's planner has context to disambiguate references like
     "make it brighter" or "now add a hat".
 
-The Qwen3.5 backend itself supports multi-turn via the new
-`chat_messages` / `chat_messages_sync` entry points in QwenClient, which
-forward a full OpenAI-style `messages` list to llama-server through the
-Qwen35Persistent node's `messages_json` input.
+The VLM backend is runtime-switchable from the sidebar:
+  - llama.cpp — Qwen3.6-27B + mmproj via external llama-server
+  - Transformers — Qwen3.5-4B in-process via the ComfyUI Qwen35Native node
+Both backends expose the same `chat_messages` / `chat_messages_sync` API,
+so multi-turn context survives a backend switch (the new backend just
+won't have seen the prior turns — only what's in `messages` carries over).
 
 Requires:
-  - ComfyUI running at COMFYUI_ENDPOINT (hosts both Qwen3.5 and
-    Qwen-Image-Edit).
+  - ComfyUI running at COMFYUI_ENDPOINT (hosts Qwen-Image-Edit; also hosts
+    Qwen3.5-4B when the Transformers backend is selected).
+  - llama-server running at LLAMACPP_ENDPOINT when the llama.cpp backend
+    is selected (run_webui.sh brings it up automatically).
   - Streamlit in the python env (`pip install streamlit`).
 
 Run:
@@ -76,6 +80,8 @@ def _init_state() -> None:
         st.session_state.user_id = "chat_user"
     if "max_rounds" not in st.session_state:
         st.session_state.max_rounds = int(settings.max_feedback_rounds)
+    if "vlm_backend" not in st.session_state:
+        st.session_state.vlm_backend = settings.vlm_backend
 
 
 # ----------------------------------------------------------------------
@@ -107,6 +113,7 @@ async def run_one_turn(
     steps: int,
     cfg: float,
     negative: str,
+    vlm_backend: str,
     on_event: Optional[Callable[[str, Any], None]] = None,
 ) -> ChatMessage:
     """Run a single agent turn and return the assistant ChatMessage."""
@@ -127,8 +134,9 @@ async def run_one_turn(
         emit("status", {"text": line})
 
     add("🔧 Initializing QwenImageAgent …")
+    add(f"🧠 VLM backend: {vlm_backend}")
 
-    agent = QwenImageAgent()
+    agent = QwenImageAgent(vlm_backend=vlm_backend)
     agent.feedback_g.max_rounds = max_rounds
 
     refs: List[str] = [source_image] if source_image else []
@@ -360,13 +368,29 @@ def build_ui() -> None:
     st.title("🎨 Qwen-Image-Agent — Multi-turn Image Editing Chat")
     st.caption(
         "Each turn can edit the previous output. The agent runs planning → "
-        "grounding → render → VLM feedback. ComfyUI hosts both Qwen3.5 and "
-        f"Qwen-Image-Edit at `{settings.comfyui_endpoint}`."
+        "grounding → render → VLM feedback. Pick the VLM backend in the "
+        f"sidebar — ComfyUI hosts Qwen-Image-Edit at `{settings.comfyui_endpoint}`."
     )
 
     # ---------------------------- sidebar ----------------------------
     with st.sidebar:
         st.header("Settings")
+
+        backend_label = {
+            "llamacpp": "llama.cpp — Qwen3.6-27B",
+            "transformers": "Transformers — Qwen3.5-4B",
+        }
+        st.session_state.vlm_backend = st.radio(
+            "VLM backend",
+            options=["llamacpp", "transformers"],
+            format_func=lambda b: backend_label[b],
+            index=0 if st.session_state.vlm_backend != "transformers" else 1,
+            help="Pick the LLM/VLM that powers planning, grounding and feedback. "
+                 "Switch any time — the next turn uses the new backend. "
+                 "llama.cpp needs llama-server running; Transformers needs the "
+                 "ComfyUI Qwen35Native node (already symlinked into custom_nodes).",
+        )
+
         st.session_state.user_id = st.text_input(
             "User ID (memory key)", value=st.session_state.user_id
         )
@@ -462,6 +486,7 @@ def build_ui() -> None:
                 steps=steps,
                 cfg=cfg,
                 negative=negative,
+                vlm_backend=st.session_state.vlm_backend,
                 on_event=_render_event,
             )
             try:

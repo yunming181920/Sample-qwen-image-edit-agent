@@ -11,6 +11,13 @@ load_dotenv()
 
 @dataclass
 class Settings:
+    # VLM backend selector — runtime switchable from the Streamlit sidebar.
+    #   "llamacpp"     -> llama-server Qwen3.6-27B + mmproj (default)
+    #   "transformers" -> in-process Qwen3.5-4B via ComfyUI Qwen35Native node
+    # make_qwen_client() accepts a few friendly spellings; the webui radio
+    # emits exactly these two canonical tokens.
+    vlm_backend: str = field(default_factory=lambda: os.getenv("VLM_BACKEND", "llamacpp"))
+
     # Qwen3.5 sampling defaults — passed to the Qwen35Persistent node as
     # workflow substitutions. ComfyUI is the single backend for both text
     # and vision inference; the Qwen35Persistent custom node reads its own
@@ -64,6 +71,28 @@ class Settings:
         "QWEN35_VISION_WORKFLOW_PATH",
         os.path.join(os.path.dirname(__file__), "workflows", "qwen35_vision.json"),
     ))
+
+    # llama-server endpoint — runs Qwen3.6-27B + mmproj out of process.
+    # Replaces the ComfyUI Qwen35Native node for the LLM/VLM role. The
+    # server exposes our custom /offload/{park,unpark,state} routes that
+    # wrap the llama_model_offload_to_cpu / reload_to_gpu C APIs added in
+    # the user's llama.cpp fork (see examples/offload/README.md there).
+    llamacpp_endpoint:      str = field(default_factory=lambda: os.getenv("LLAMACPP_ENDPOINT", "http://127.0.0.1:8081"))
+    llamacpp_host:          str = field(default_factory=lambda: os.getenv("LLAMACPP_HOST", "127.0.0.1"))
+    llamacpp_port:          int = field(default_factory=lambda: int(os.getenv("LLAMACPP_PORT", "8081")))
+    llamacpp_model_path:    str = field(default_factory=lambda: os.getenv(
+        "LLAMACPP_MODEL_PATH",
+        "/mnt/sdb2/models/Qwen3.6-27B/Qwen3.6-27B-Q3_K_S.gguf",
+    ))
+    llamacpp_mmproj_path:   str = field(default_factory=lambda: os.getenv(
+        "LLAMACPP_MMPROJ_PATH",
+        "/mnt/sdb2/models/Qwen3.6-27B/mmproj-BF16.gguf",
+    ))
+    llamacpp_n_gpu_layers:  int = field(default_factory=lambda: int(os.getenv("LLAMACPP_NGL", "99")))
+    llamacpp_ctx_size:      int = field(default_factory=lambda: int(os.getenv("LLAMACPP_CTX", "32768")))
+    llamacpp_home:          str = field(default_factory=lambda: os.getenv("LLAMACPP_HOME", "/home/user/github/llama.cpp"))
+    # Optional extra CLI flags passed to llama-server verbatim (e.g. "--jinja --reasoning-preserve").
+    llamacpp_extra_args:    str = field(default_factory=lambda: os.getenv("LLAMACPP_EXTRA_ARGS", "--jinja"))
 
 
 settings = Settings()
