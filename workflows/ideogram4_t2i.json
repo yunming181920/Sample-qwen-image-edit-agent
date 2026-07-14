@@ -1,0 +1,161 @@
+{
+  "185": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "ideogram4_fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "200": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "ideogram4_unconditional_fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "187": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_8b_fp8_scaled.safetensors",
+      "type": "ideogram4"
+    }
+  },
+  "177": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    }
+  },
+  "186": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "187",
+        0
+      ],
+      "text": "__PROMPT__"
+    }
+  },
+  "178": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "186",
+        0
+      ]
+    }
+  },
+  "203": {
+    "class_type": "CFGOverride",
+    "inputs": {
+      "model": [
+        "185",
+        0
+      ],
+      "cfg": 3.0,
+      "start_percent": 0.9,
+      "end_percent": 1.0
+    }
+  },
+  "201": {
+    "class_type": "DualModelGuider",
+    "inputs": {
+      "model": [
+        "203",
+        0
+      ],
+      "model_negative": [
+        "200",
+        0
+      ],
+      "positive": [
+        "186",
+        0
+      ],
+      "negative": [
+        "178",
+        0
+      ],
+      "cfg": 7.0
+    }
+  },
+  "179": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    }
+  },
+  "183": {
+    "class_type": "Ideogram4Scheduler",
+    "inputs": {
+      "steps": 20,
+      "width": 1024,
+      "height": 1024,
+      "mu": 0.0,
+      "std": 1.75
+    }
+  },
+  "182": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    }
+  },
+  "184": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": "__SEED__"
+    }
+  },
+  "180": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "184",
+        0
+      ],
+      "guider": [
+        "201",
+        0
+      ],
+      "sampler": [
+        "182",
+        0
+      ],
+      "sigmas": [
+        "183",
+        0
+      ],
+      "latent_image": [
+        "179",
+        0
+      ]
+    }
+  },
+  "181": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "180",
+        0
+      ],
+      "vae": [
+        "177",
+        0
+      ]
+    }
+  },
+  "999": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "181",
+        0
+      ],
+      "filename_prefix": "ideogram4_t2i"
+    },
+    "_meta": {}
+  }
+}

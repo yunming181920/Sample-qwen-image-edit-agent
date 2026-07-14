@@ -81,8 +81,8 @@
       "negative": ["8", 0],
       "latent_image": ["6", 0],
       "seed": "__SEED__",
-      "steps": "__STEPS__",
-      "cfg": "__CFG__",
+      "steps": 4,
+      "cfg": 1.0,
       "sampler_name": "euler",
       "scheduler": "simple",
       "denoise": 1.0

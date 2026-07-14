@@ -29,13 +29,6 @@ class ConversationTurn:
     timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat())
 
 
-@dataclass
-class UserProfile:
-    user_id: str
-    attributes: Dict[str, str] = field(default_factory=dict)   # e.g. {"prefer_style": "watercolor"}
-    updated_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
-
-
 class MemoryStore:
     """A simple per-user JSON store. Not designed for scale — good enough for
     a single-user or small-team agent."""
@@ -49,10 +42,6 @@ class MemoryStore:
     def _history_path(self, user_id: str) -> Path:
         safe = _safe(user_id)
         return self.root / safe / "history.json"
-
-    def _profile_path(self, user_id: str) -> Path:
-        safe = _safe(user_id)
-        return self.root / safe / "profile.json"
 
     def _kb_path(self, user_id: str) -> Path:
         safe = _safe(user_id)
@@ -85,30 +74,6 @@ class MemoryStore:
         if limit:
             turns = turns[-limit:]
         return turns
-
-    # --- user profile -----------------------------------------------
-
-    def get_profile(self, user_id: str) -> UserProfile:
-        path = self._profile_path(user_id)
-        if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                return UserProfile(**data)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        return UserProfile(user_id=user_id)
-
-    def update_profile(self, user_id: str, updates: Dict[str, str]) -> UserProfile:
-        profile = self.get_profile(user_id)
-        profile.attributes.update(updates)
-        profile.updated_at = datetime.utcnow().isoformat()
-        path = self._profile_path(user_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(profile.__dict__, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return profile
 
     # --- text knowledge base ----------------------------------------
 

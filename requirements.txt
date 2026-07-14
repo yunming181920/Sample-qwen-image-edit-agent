@@ -4,3 +4,4 @@ python-dotenv>=1.0.0
 pydantic>=2.5.0
 Pillow>=10.0.0
 streamlit>=1.30.0     # Web UI — `streamlit run streamlit_app.py`
+pytest>=8.0.0         # tests/ — `pytest` (4 canonical workflow cases + routing unit tests)

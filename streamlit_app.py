@@ -13,14 +13,18 @@ Each chat turn:
     next turn's planner has context to disambiguate references like
     "make it brighter" or "now add a hat".
 
-The Qwen3.5 backend itself supports multi-turn via the new
-`chat_messages` / `chat_messages_sync` entry points in QwenClient, which
-forward a full OpenAI-style `messages` list to llama-server through the
-Qwen35Persistent node's `messages_json` input.
+The VLM backend is runtime-switchable from the sidebar:
+  - llama.cpp — Qwen3.6-27B + mmproj via external llama-server
+  - Transformers — Qwen3.5-4B in-process via the ComfyUI Qwen35Native node
+Both backends expose the same `chat_messages` / `chat_messages_sync` API,
+so multi-turn context survives a backend switch (the new backend just
+won't have seen the prior turns — only what's in `messages` carries over).
 
 Requires:
-  - ComfyUI running at COMFYUI_ENDPOINT (hosts both Qwen3.5 and
-    Qwen-Image-Edit).
+  - ComfyUI running at COMFYUI_ENDPOINT (hosts Qwen-Image-Edit; also hosts
+    Qwen3.5-4B when the Transformers backend is selected).
+  - llama-server running at LLAMACPP_ENDPOINT when the llama.cpp backend
+    is selected (run_webui.sh brings it up automatically).
   - Streamlit in the python env (`pip install streamlit`).
 
 Run:
@@ -76,6 +80,8 @@ def _init_state() -> None:
         st.session_state.user_id = "chat_user"
     if "max_rounds" not in st.session_state:
         st.session_state.max_rounds = int(settings.max_feedback_rounds)
+    if "vlm_backend" not in st.session_state:
+        st.session_state.vlm_backend = settings.vlm_backend
 
 
 # ----------------------------------------------------------------------
@@ -104,9 +110,8 @@ async def run_one_turn(
     max_rounds: int,
     user_id: str,
     seed: Optional[int],
-    steps: int,
-    cfg: float,
     negative: str,
+    vlm_backend: str,
     on_event: Optional[Callable[[str, Any], None]] = None,
 ) -> ChatMessage:
     """Run a single agent turn and return the assistant ChatMessage."""
@@ -127,8 +132,9 @@ async def run_one_turn(
         emit("status", {"text": line})
 
     add("🔧 Initializing QwenImageAgent …")
+    add(f"🧠 VLM backend: {vlm_backend}")
 
-    agent = QwenImageAgent()
+    agent = QwenImageAgent(vlm_backend=vlm_backend)
     agent.feedback_g.max_rounds = max_rounds
 
     refs: List[str] = [source_image] if source_image else []
@@ -141,8 +147,6 @@ async def run_one_turn(
         conversation_turn=len(history),
         negative_prompt=(negative or "").strip(),
         seed=int(seed) if seed is not None else None,
-        steps=int(steps),
-        cfg=float(cfg),
     )
     state = AgentState(user_context=user_ctx)
     loop = asyncio.get_running_loop()
@@ -181,6 +185,26 @@ async def run_one_turn(
             "prompt": state.current_prompt,
         })
 
+        # Ideogram Magic Prompt enhancement — only fires on the pure T2I path.
+        # Replaces state.current_prompt with Ideogram's JSON caption so the
+        # local ideogram4_t2i workflow gets the format the model is trained on.
+        if agent.ideogram_mp.enabled and state.scenario.value == "text_to_image":
+            add("✨ Ideogram Magic Prompt enhancement …")
+            enhanced = await _run(agent.maybe_enhance_prompt_with_magic_prompt, state)
+            if enhanced:
+                emit("magic_prompt", {
+                    "before_chars": len(enhanced),  # we don't keep the pre-enhanced text here
+                    "after_chars": len(enhanced),
+                    "preview": _short(enhanced, 400),
+                })
+                add(f"✨ Magic Prompt: {_short(enhanced, 140)}")
+            else:
+                add("⏭️ Magic Prompt skipped (disabled or scenario mismatch).")
+        else:
+            # Still call it so agent.run() (used by main.py) and run_one_turn
+            # behave identically; it's a no-op when disabled.
+            await _run(agent.maybe_enhance_prompt_with_magic_prompt, state)
+
         workflow_path, input_image_for_render, extra_refs = agent._route_by_scenario(state)
         wf_name = Path(workflow_path).stem
         src_name = Path(input_image_for_render).name if input_image_for_render else "(T2I)"
@@ -197,8 +221,6 @@ async def run_one_turn(
                     negative_prompt=state.generation.negative_prompt,
                     input_image_path=input_image_for_render,
                     seed=user_ctx.seed,
-                    steps=user_ctx.steps,
-                    cfg=user_ctx.cfg,
                     output_dir=str(CHAT_OUTPUT_DIR),
                     extra_images=extra_refs,
                 )
@@ -303,6 +325,9 @@ def _render_event(event_type: str, payload: Any) -> None:
         intent = payload.get("intent", "") or "n/a"
         prompt = payload.get("prompt", "")
         st.markdown(f"**Intent:** `{intent}`  •  **Rewritten prompt:** {_short(prompt, 400)}")
+    elif event_type == "magic_prompt":
+        preview = payload.get("preview", "")
+        st.markdown(f"**✨ Ideogram Magic Prompt caption:** `{preview}`")
     elif event_type == "workflow":
         wf = payload.get("workflow", "")
         src = payload.get("source", "")
@@ -360,13 +385,29 @@ def build_ui() -> None:
     st.title("🎨 Qwen-Image-Agent — Multi-turn Image Editing Chat")
     st.caption(
         "Each turn can edit the previous output. The agent runs planning → "
-        "grounding → render → VLM feedback. ComfyUI hosts both Qwen3.5 and "
-        f"Qwen-Image-Edit at `{settings.comfyui_endpoint}`."
+        "grounding → render → VLM feedback. Pick the VLM backend in the "
+        f"sidebar — ComfyUI hosts Qwen-Image-Edit at `{settings.comfyui_endpoint}`."
     )
 
     # ---------------------------- sidebar ----------------------------
     with st.sidebar:
         st.header("Settings")
+
+        backend_label = {
+            "llamacpp": "llama.cpp — Qwen3.6-27B",
+            "transformers": "Transformers — Qwen3.5-4B",
+        }
+        st.session_state.vlm_backend = st.radio(
+            "VLM backend",
+            options=["llamacpp", "transformers"],
+            format_func=lambda b: backend_label[b],
+            index=0 if st.session_state.vlm_backend != "transformers" else 1,
+            help="Pick the LLM/VLM that powers planning, grounding and feedback. "
+                 "Switch any time — the next turn uses the new backend. "
+                 "llama.cpp needs llama-server running; Transformers needs the "
+                 "ComfyUI Qwen35Native node (already symlinked into custom_nodes).",
+        )
+
         st.session_state.user_id = st.text_input(
             "User ID (memory key)", value=st.session_state.user_id
         )
@@ -380,11 +421,6 @@ def build_ui() -> None:
             "Seed (blank = random)", value=None, min_value=0,
             max_value=2**31 - 1, step=1,
         )
-        steps = st.slider(
-            "Steps", 1, 50, value=4, step=1,
-            help="Qwen-Image-Edit Lightning = 4 steps.",
-        )
-        cfg = st.slider("CFG", 0.0, 20.0, value=1.0, step=0.1)
 
         chain_prev = st.checkbox(
             "Use previous output as source (chained edit)",
@@ -459,9 +495,8 @@ def build_ui() -> None:
                 max_rounds=st.session_state.max_rounds,
                 user_id=st.session_state.user_id,
                 seed=seed,
-                steps=steps,
-                cfg=cfg,
                 negative=negative,
+                vlm_backend=st.session_state.vlm_backend,
                 on_event=_render_event,
             )
             try:
