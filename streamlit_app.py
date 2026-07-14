@@ -110,8 +110,6 @@ async def run_one_turn(
     max_rounds: int,
     user_id: str,
     seed: Optional[int],
-    steps: int,
-    cfg: float,
     negative: str,
     vlm_backend: str,
     on_event: Optional[Callable[[str, Any], None]] = None,
@@ -149,8 +147,6 @@ async def run_one_turn(
         conversation_turn=len(history),
         negative_prompt=(negative or "").strip(),
         seed=int(seed) if seed is not None else None,
-        steps=int(steps),
-        cfg=float(cfg),
     )
     state = AgentState(user_context=user_ctx)
     loop = asyncio.get_running_loop()
@@ -189,6 +185,26 @@ async def run_one_turn(
             "prompt": state.current_prompt,
         })
 
+        # Ideogram Magic Prompt enhancement — only fires on the pure T2I path.
+        # Replaces state.current_prompt with Ideogram's JSON caption so the
+        # local ideogram4_t2i workflow gets the format the model is trained on.
+        if agent.ideogram_mp.enabled and state.scenario.value == "text_to_image":
+            add("✨ Ideogram Magic Prompt enhancement …")
+            enhanced = await _run(agent.maybe_enhance_prompt_with_magic_prompt, state)
+            if enhanced:
+                emit("magic_prompt", {
+                    "before_chars": len(enhanced),  # we don't keep the pre-enhanced text here
+                    "after_chars": len(enhanced),
+                    "preview": _short(enhanced, 400),
+                })
+                add(f"✨ Magic Prompt: {_short(enhanced, 140)}")
+            else:
+                add("⏭️ Magic Prompt skipped (disabled or scenario mismatch).")
+        else:
+            # Still call it so agent.run() (used by main.py) and run_one_turn
+            # behave identically; it's a no-op when disabled.
+            await _run(agent.maybe_enhance_prompt_with_magic_prompt, state)
+
         workflow_path, input_image_for_render, extra_refs = agent._route_by_scenario(state)
         wf_name = Path(workflow_path).stem
         src_name = Path(input_image_for_render).name if input_image_for_render else "(T2I)"
@@ -205,8 +221,6 @@ async def run_one_turn(
                     negative_prompt=state.generation.negative_prompt,
                     input_image_path=input_image_for_render,
                     seed=user_ctx.seed,
-                    steps=user_ctx.steps,
-                    cfg=user_ctx.cfg,
                     output_dir=str(CHAT_OUTPUT_DIR),
                     extra_images=extra_refs,
                 )
@@ -311,6 +325,9 @@ def _render_event(event_type: str, payload: Any) -> None:
         intent = payload.get("intent", "") or "n/a"
         prompt = payload.get("prompt", "")
         st.markdown(f"**Intent:** `{intent}`  •  **Rewritten prompt:** {_short(prompt, 400)}")
+    elif event_type == "magic_prompt":
+        preview = payload.get("preview", "")
+        st.markdown(f"**✨ Ideogram Magic Prompt caption:** `{preview}`")
     elif event_type == "workflow":
         wf = payload.get("workflow", "")
         src = payload.get("source", "")
@@ -404,11 +421,6 @@ def build_ui() -> None:
             "Seed (blank = random)", value=None, min_value=0,
             max_value=2**31 - 1, step=1,
         )
-        steps = st.slider(
-            "Steps", 1, 50, value=4, step=1,
-            help="Qwen-Image-Edit Lightning = 4 steps.",
-        )
-        cfg = st.slider("CFG", 0.0, 20.0, value=1.0, step=0.1)
 
         chain_prev = st.checkbox(
             "Use previous output as source (chained edit)",
@@ -483,8 +495,6 @@ def build_ui() -> None:
                 max_rounds=st.session_state.max_rounds,
                 user_id=st.session_state.user_id,
                 seed=seed,
-                steps=steps,
-                cfg=cfg,
                 negative=negative,
                 vlm_backend=st.session_state.vlm_backend,
                 on_event=_render_event,

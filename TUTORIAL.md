@@ -8,9 +8,9 @@
 
 # TUTORIAL — Deploy & Use Qwen-Image-Agent
 
-End-to-end walkthrough: install dependencies, wire up ComfyUI, run the agent on a real prompt. Tested on AMD ROCm (RX 9070 XT, 16 GB) and should work on NVIDIA CUDA with the same steps.
+End-to-end walkthrough: install dependencies, wire up ComfyUI + llama-server, run the agent on a real prompt. Tested on AMD ROCm (RX 9070 XT, 16 GB) and should work on NVIDIA CUDA with the same steps.
 
-Total setup time: ~30 minutes (mostly model downloads). First agent run: ~3 minutes (cold model load + image gen).
+Total setup time: ~1 hour (mostly model downloads). First agent run: ~3 minutes (cold model load + image gen).
 
 ---
 
@@ -18,16 +18,17 @@ Total setup time: ~30 minutes (mostly model downloads). First agent run: ~3 minu
 
 | Component | Why | Notes |
 |---|---|---|
-| GPU with ≥ 16 GB VRAM | Qwen-Image-Edit FP8 lives here | The LLM runs on CPU by default, so the GPU is dedicated to image gen |
-| ComfyUI running locally | Image generation backend + HTTP forwarder to llama-server | Tested on ROCm 7.2 / CUDA 12.x |
-| `llama-server` binary | Spawned by the **agent process** for Qwen3.5 inference (CPU mode default) | Build from llama.cpp source |
-| ≥ 8-core CPU + 32 GB RAM | CPU inference for Qwen3.5-9B Q4_K_M | Slower than GPU but coexists peacefully with diffusion model |
-| ~30 GB disk for models | Qwen3.5 GGUF + mmproj + Qwen-Image-Edit FP8 + VAE + TE + LoRA | See §3 for exact files |
+| GPU with ≥ 16 GB VRAM | Qwen-Image-Edit FP8 + (optionally) Qwen3.6-27B both want to live here | 24 GB+ removes the VRAM-arbitration tax |
+| ComfyUI running locally | Image generation backend + host for the in-process Qwen3.5-4B (when `VLM_BACKEND=transformers`) | Tested on ROCm 7.2 / CUDA 12.x |
+| `llama-server` binary | External server for Qwen3.6-27B (only when `VLM_BACKEND=llamacpp`) | Build from the project's llama.cpp fork — see §4 |
+| ≥ 8-core CPU + 32 GB RAM | System RAM caches parked LLM weights between calls | Parked 27B Q3_K_S occupies ~12 GB pinned |
+| ~50 GB disk for models | Qwen-Image-Edit FP8 + VAE + TE + LoRA + Ideogram4 + Qwen3.6-27B GGUF + mmproj | See §3 for exact files |
 | Python ≥ 3.10 | For the agent code | 3.13 tested |
 
 Optional but recommended:
-- **Bing reachable from your network** (used for image search; works directly from CN, no proxy needed)
-- **ComfyUI-Custom-Scripts (pysssss)** installed — provides the `ShowText|pysssss` node that surfaces Qwen3.5 text output via the history API
+- **Bing reachable from your network** — image search uses Bing directly (no proxy needed from CN).
+- **ComfyUI-Custom-Scripts (pysssss)** — provides `ShowText|pysssss` so Qwen3.5 text output surfaces via history API.
+- **Ideogram API key** — for the Magic Prompt rewrite that boosts Ideogram4 T2I quality. Get one at https://developer.ideogram.ai/.
 
 ---
 
@@ -39,7 +40,7 @@ cd qwen-image-agent
 pip install -r requirements.txt
 ```
 
-`requirements.txt` is intentionally minimal (httpx, ddgs, python-dotenv, pydantic, Pillow) — the agent itself doesn't need torch. Torch lives in ComfyUI's venv.
+`requirements.txt` is intentionally minimal (httpx, ddgs, python-dotenv, pydantic, Pillow, streamlit) — the agent itself doesn't need torch. Torch lives in ComfyUI's venv.
 
 ---
 
@@ -50,38 +51,48 @@ Drop these under your ComfyUI `models/` directory:
 ```
 models/
 ├── diffusion_models/
-│   └── Qwen_Image_Edit_2511_FP8_ComfyUI_FP8.safetensors   (~10 GB)
+│   └── Qwen_Image_Edit_2511_FP8_ComfyUI_FP8.safetensors    (~10 GB)
 ├── text_encoders/
-│   └── qwen_2.5_vl_7b_fp8_scaled.safetensors              (~7 GB)
+│   └── qwen_2.5_vl_7b_fp8_scaled.safetensors               (~7 GB)
 ├── vae/
-│   └── qwen_image_vae.safetensors                          (~250 MB)
+│   └── qwen_image_vae.safetensors                           (~250 MB)
 ├── loras/
 │   └── Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors   (~80 MB)
+├── unet/
+│   └── ideogram4.safetensors                                (~12 GB, only for pure-T2I)
 └── LLM/
-    └── Qwen3.5-9B-GGUF/
-        ├── Qwen3.5-9B-Q4_K_M.gguf                          (~5.7 GB)
-        └── mmproj-BF16.gguf                                 (~880 MB)
+    ├── Qwen3.6-27B/                                          # for VLM_BACKEND=llamacpp (default)
+    │   ├── Qwen3.6-27B-Q3_K_S.gguf                          (~12 GB)
+    │   └── mmproj-BF16.gguf                                  (~2 GB)
+    └── Qwen3.5-4B/                                           # for VLM_BACKEND=transformers
+        ├── config.json
+        ├── model.safetensors (sharded OK)
+        ├── tokenizer.json
+        ├── preprocessor_config.json
+        └── chat_template.jinja                               (~9 GB BF16 total)
 ```
 
 Sources:
-- **Qwen-Image-Edit 2511 FP8**: search Hugging Face for `Qwen/Qwen-Image-Edit-2511` (FP8 ComfyUI checkpoint)
-- **Lightning 4-step LoRA**: community upload `Qwen-Image-Edit-2511-Lightning-4steps`
-- **Qwen3.5-9B GGUF + mmproj**: `Qwen/Qwen3.5-9B-GGUF` (pick Q4_K_M for 16 GB GPUs; Q8_0 for 24 GB+)
+- **Qwen-Image-Edit 2511 FP8**: search Hugging Face for `Qwen/Qwen-Image-Edit-2511`.
+- **Lightning 4-step LoRA**: community upload `Qwen-Image-Edit-2511-Lightning-4steps`.
+- **Ideogram4**: Hugging Face `ideogram/ideogram4` (or the project's local `ideogram4` repo).
+- **Qwen3.6-27B GGUF + mmproj**: `Qwen/Qwen3.6-27B-GGUF` (Q3_K_S fits 16 GB GPU; Q5_K_M for 24 GB+).
+- **Qwen3.5-4B BF16**: `Qwen/Qwen3.5-4B` (only needed when using the transformers backend).
 
-If you have less than 16 GB VRAM, swap to **Qwen3.5-4B GGUF** (~3 GB at Q4) — the agent-owned subprocess will use 3 GB instead of 6.
+You only need **one** of the two LLM dirs at a time. The default path in `.env` points at the 27B; switch in `.env` if you only downloaded the 4B.
 
 ---
 
-## 4. Build `llama-server`
+## 4. Build `llama-server` (only for `VLM_BACKEND=llamacpp`)
 
-The agent process spawns `llama-server` (the persistent-server variant of llama.cpp) as a subprocess to serve Qwen3.5 over OpenAI-compatible HTTP. The agent owns the lifecycle: every `QwenClient.chat*()` call does `ensure_running() → call → stop()` by default, so VRAM is freed for Qwen-Image-Edit between calls. ComfyUI is just an HTTP forwarder — it doesn't spawn or manage `llama-server` anymore.
+`llama-server` runs Qwen3.6-27B + mmproj out of process. The agent drives it over HTTP, and around each call parks/unparks the weights between GPU and host pinned RAM via custom `/offload/{park,unpark}` routes. **Those routes are not in upstream llama.cpp** — you need the project's fork.
 
 ```bash
-git clone https://github.com/ggerov/llama.cpp
-cd llama.cpp
+git clone <your-llama.cpp-fork> /home/USER/github/llama.cpp
+cd /home/USER/github/llama.cpp
 
-# AMD ROCm
-cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGET=gfx1201  # adjust to your arch
+# AMD ROCm (RDNA4 / RX 9070 XT example — adjust AMDGPU_TARGET to your arch)
+cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGET=gfx1201
 cmake --build build --target llama-server -j
 
 # NVIDIA CUDA
@@ -89,9 +100,15 @@ cmake -B build -DGGML_CUDA=ON
 cmake --build build --target llama-server -j
 ```
 
-The binary ends up at `build/bin/llama-server`. Note its absolute path — you'll set `QWEN35_LLBIN` to it.
+The binary lands at `build/bin/llama-server`. Set `LLAMACPP_HOME` in `.env` to the repo root (the launcher uses `$LLAMACPP_HOME/build/bin/llama-server`).
 
-To find your AMD GPU arch: `rocminfo | grep gfx` (typical values: `gfx1101` for RX 7900, `gfx1201` for RX 9070).
+To find your AMD GPU arch: `rocminfo | grep gfx` (typical: `gfx1101` RX 7900, `gfx1201` RX 9070).
+
+**LD_LIBRARY_PATH gotcha.** The HIP-enabled `llama-server` needs `libggml-hip.so` + `libamdhip64.so` from the build dir and `/opt/rocm/lib`. If you have an old CPU-only llama.cpp on the global `LD_LIBRARY_PATH` (e.g. via `.bashrc`), it'll shadow the new one and `--list-devices` returns nothing. `run_webui.sh` already prepends the right paths; if you launch manually, do:
+
+```bash
+export LD_LIBRARY_PATH=/home/USER/github/llama.cpp/build/bin:/opt/rocm/lib:$LD_LIBRARY_PATH
+```
 
 ---
 
@@ -104,256 +121,197 @@ cp .env.example .env
 Edit `.env` and verify these at minimum:
 
 ```dotenv
-# Where ComfyUI listens
+# ===== VLM backend (runtime-switchable in the Streamlit sidebar) =====
+# llamacpp     -> llama-server Qwen3.6-27B + mmproj (default)
+# transformers -> in-process Qwen3.5-4B via ComfyUI Qwen35Native node
+VLM_BACKEND=llamacpp
+
+# ===== ComfyUI =====
 COMFYUI_ENDPOINT=http://localhost:8188
 COMFYUI_TIMEOUT=1800
 
-# llama-server binary you built in §4
-QWEN35_LLBIN=/home/USER/github/llama.cpp/build/bin/llama-server
-QWEN35_MODEL=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf
-QWEN35_MMPROJ=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/mmproj-BF16.gguf
-QWEN35_HOST=127.0.0.1
-QWEN35_PORT=8082
-# 0 = run LLM on CPU (default; no VRAM contention with image gen).
-# Set to 99 to put layers on GPU; then also enable the offload flags below.
-QWEN35_NGL=0
-QWEN35_CTX=8192
-QWEN35_START_TIMEOUT=180
-QWEN35_IDLE_TIMEOUT=0   # 0 = never auto-kill in CPU mode
+# ===== llama-server =====
+LLAMACPP_HOST=127.0.0.1
+LLAMACPP_PORT=8081
+LLAMACPP_ENDPOINT=http://127.0.0.1:8081
+LLAMACPP_HOME=/home/USER/github/llama.cpp
+LLAMACPP_MODEL_PATH=/path/to/Qwen3.6-27B-Q3_K_S.gguf
+LLAMACPP_MMPROJ_PATH=/path/to/mmproj-BF16.gguf
+LLAMACPP_NGL=99
+# 16 GB VRAM: use 8192 + single slot, NOT the 32k/4-slot default, or the
+# vision encoder OOMs on the first VLM call.
+LLAMACPP_CTX=8192
+LLAMACPP_EXTRA_ARGS=--jinja
 
-# Only consulted when QWEN35_NGL>0 (GPU mode). In CPU mode these are no-ops.
-QWEN35_OFFLOAD_AFTER_CALL=0
-QWEN35_FREE_COMFYUI_BEFORE_CALL=0
-
-# Sampling defaults (passed to every Qwen3.5 call)
+# ===== Qwen sampling defaults =====
 LLM_MAX_TOKENS=1024
 LLM_TEMPERATURE=0.7
 LLM_TOP_P=0.8
 LLM_TOP_K=20
 LLM_REPEAT_PENALTY=1.0
 
-# Feedback loop iterations (set to 0 to skip self-review for speed)
+# ===== Agent =====
 MAX_FEEDBACK_ROUNDS=3
-
-# Image search
 WEB_SEARCH_LIMIT=5
 IMAGE_SEARCH_LIMIT=5
-
-# SKIP DuckDuckGo entirely (CN-friendly; image search goes straight to Bing)
 WEB_SEARCH_DISABLE_DDG=1
+
+# ===== Ideogram Magic Prompt (optional; T2I quality boost) =====
+# Leave IDEOGRAM_API_KEY empty to disable — agent falls back to plain prompt.
+IDEOGRAM_API_KEY=
+IDEOGRAM_MAGIC_PROMPT_ENABLED=1
+IDEOGRAM_MAGIC_PROMPT_ASPECT_RATIO=1:1
 ```
 
 ---
 
 ## 6. Symlink the custom node into ComfyUI
 
-The `comfyui_nodes/qwen35_persistent/` directory in this repo is a ComfyUI custom node. Symlink it so ComfyUI picks it up:
+The `comfyui_nodes/qwen35_native/` directory is a ComfyUI custom node. Symlink it so ComfyUI picks it up:
 
 ```bash
-ln -s $(pwd)/comfyui_nodes/qwen35_persistent \
-      /home/USER/github/ComfyUI/custom_nodes/qwen35_persistent
+ln -s $(pwd)/comfyui_nodes/qwen35_native \
+      /home/USER/github/ComfyUI/custom_nodes/qwen35_native
 ```
 
-(Symlink, don't copy — that way `git pull` updates flow through.)
+(Symlink, don't copy — `git pull` updates flow through automatically.)
+
+This node hosts the in-process Qwen3.5-4B (transformers backend) **and** registers the `/qwen35_native/{state,to_cpu,to_cuda,unload}` HTTP routes the agent uses for VRAM arbitration. It's required even if you only use `VLM_BACKEND=llamacpp` — the routes are part of the parking handshake.
 
 ---
 
-## 7. Start ComfyUI
+## 7. Start the stack
 
-ComfyUI must be started **from this project directory** so `python-dotenv` loads `.env` — it only needs `QWEN35_HOST` / `QWEN35_PORT` (to know where `llama-server` lives), but sourcing `.env` here keeps both processes consistent.
+### One-shot (recommended)
 
 ```bash
-cd /home/USER/github/qwen-image-agent
-set -a && source .env && set +a   # export env vars to shell
+./run_webui.sh
+```
 
+Brings up ComfyUI + llama-server (when needed), then runs `streamlit run streamlit_app.py` in the foreground. Useful flags:
+- `--no-comfyui` / `--no-llamacpp` — assume that service is already running elsewhere.
+- `--keep-comfyui` / `--keep-llamacpp` — don't kill the service when Streamlit exits.
+
+### Manual (for debugging)
+
+Start ComfyUI in one shell:
+
+```bash
 cd /home/USER/github/ComfyUI
 python main.py --listen 127.0.0.1 --port 8188 \
-  --output-directory /home/USER/github/qwen-image-agent/outputs \
-  --input-directory  /home/USER/github/qwen-image-agent/data/search_refs
+  --use-flash-attention --async-offload 2 --enable-dynamic-vram \
+  --supports-fp8-compute --default-hashing-function md5 --mmap-torch-files
 ```
 
-In a separate shell, verify the node registered:
+Start llama-server in another (only when `VLM_BACKEND=llamacpp`):
 
 ```bash
-curl -s http://127.0.0.1:8188/object_info/Qwen35Persistent | head -c 200
+GGML_CUDA_REGISTER_HOST=1 \
+LD_LIBRARY_PATH=/home/USER/github/llama.cpp/build/bin:/opt/rocm/lib:$LD_LIBRARY_PATH \
+/home/USER/github/llama.cpp/build/bin/llama-server \
+  -m $LLAMACPP_MODEL_PATH \
+  --mmproj $LLAMACPP_MMPROJ_PATH \
+  -ngl 99 -c 8192 -np 1 \
+  --host 127.0.0.1 --port 8081 \
+  --jinja
 ```
 
-You should see JSON with `"Qwen35Persistent": {"input": {"required": {...}}`. If you get `{}` or empty, check ComfyUI's startup log — most likely a Python import error inside `qwen35_persistent/`.
+`GGML_CUDA_REGISTER_HOST=1` enables pinned host memory so park/unpark hits PCIe DMA bandwidth instead of malloc'd memcpy.
+
+Verify both endpoints:
+
+```bash
+curl -s http://127.0.0.1:8188/system_stats | head -c 100   # ComfyUI
+curl -s http://127.0.0.1:8081/health                        # llama-server -> {"status":"ok"}
+curl -s http://127.0.0.1:8188/qwen35_native/state           # custom node registered?
+```
 
 ---
 
 ## 8. First run (smoke test)
 
-The agent process owns `llama-server`, so smoke tests must go through `QwenClient` (which calls `VLMServer.ensure_running()` before the call and `after_call()` after). Calling `ComfyUIClient` directly will fail because no one spawned `llama-server`.
+### LLM smoke test (one chat call, no image gen)
 
 ```bash
 cd /home/USER/github/qwen-image-agent
-set -a && source .env && set +a   # the agent reads QWEN35_* to spawn llama-server
 python -c "
 import asyncio
-from agent.comfyui_client import ComfyUIClient
-from agent.qwen_client import QwenClient
+from agent.qwen_client import make_qwen_client
 
 async def main():
-    async with ComfyUIClient() as comfy:
-        q = QwenClient(comfyui=comfy)
-        text = q.chat(
-            system='Reply in one short sentence.',
-            user='Say hi and tell me what 2+2 equals.',
-            temperature=0.3,
-            max_tokens=120,
-        )
-        print(text)
+    q = make_qwen_client('llamacpp')   # or 'transformers'
+    print(q.chat(
+        system='Reply in one short sentence.',
+        user='Say hi and tell me what 2+2 equals.',
+        temperature=0.3,
+        max_tokens=120,
+    ))
 
 asyncio.run(main())
 "
 ```
 
-**Expected**: ~30-60 s on first call (cold llama-server startup + GGUF load + KSampler cold cache). Output is something like `你好！2+2 等于 4。`. With the default `QWEN35_OFFLOAD_AFTER_CALL=1`, every call pays this cold-start tax — the subprocess is killed at the end of each call to free VRAM.
+**Expected**: ~10-30 s on first call (parked weights → unpark). Output like `Hello! 2+2 equals 4.`
 
-If you see `RuntimeError: llama-server not reachable at http://127.0.0.1:8082 (agent must spawn it via VLMServer.ensure_running())`, the agent failed to spawn the subprocess. Check `/tmp/qwen35-llama-server.log`.
+If you see HTTP errors against `:8081`, check that llama-server is running. If you see OOM during unpark, drop `LLAMACPP_CTX` to 4096 and retry.
 
-### Multi-turn smoke test
-
-The Qwen3.5 backend also supports **multi-turn** chat — pass a full OpenAI-style
-`messages` list and the model remembers earlier turns. Quick check:
+### End-to-end agent run
 
 ```bash
-cd /home/USER/github/qwen-image-agent
-set -a && source .env && set +a
-python -c "
-import asyncio
-from agent.comfyui_client import ComfyUIClient
-from agent.qwen_client import QwenClient
-
-async def main():
-    async with ComfyUIClient() as comfy:
-        q = QwenClient(comfyui=comfy)
-        out = q.chat_messages(messages=[
-            {'role': 'system', 'content': 'You are a terse assistant.'},
-            {'role': 'user', 'content': 'My favorite color is teal.'},
-            {'role': 'assistant', 'content': 'Got it — your favorite color is teal.'},
-            {'role': 'user', 'content': 'What is my favorite color? Answer with just the color name.'},
-        ], temperature=0.0, max_tokens=64)
-        print(out)
-
-asyncio.run(main())
-"
+python main.py --prompt "一只猫在房顶，盯着屏幕" --output-dir ./outputs --trajectory -v
 ```
 
-**Expected**: `Teal` (proves multi-turn history is preserved). If you see
-something unrelated, the most likely cause is the `__MESSAGES_JSON__` token
-being stripped by an old workflow file — make sure
-`workflows/qwen35_text.json` includes `"messages_json": "__MESSAGES_JSON__"`.
+**Expected phases** (≈ 3 min total):
+1. **Information planning** — 0 questions for this prompt (common-knowledge cat + scene).
+2. **Content planning (Path B)** — long-form LLM paragraph.
+3. **Ideogram Magic Prompt** — rewrites to ~2 KB structured JSON caption.
+4. **Render** — Ideogram4 generates.
+5. **Feedback round 0** — VLM checklist eval. If fail, content planner rewrites and re-renders (up to `MAX_FEEDBACK_ROUNDS`).
+
+Look at `outputs/last_trajectory.json` for the full step-by-step trace.
 
 ---
 
-## 9. Run the agent end-to-end
+## 9. Try all three scenarios
 
-### CLI
+The agent classifies each prompt into one of three scenarios. Try these to exercise each path:
 
-```bash
-python main.py \
-  --prompt "Replace the person's clothes with the Uniqlo UT Gojo Satoru Shueisha 100th anniversary t-shirt" \
-  --reference /path/to/your/input.jpg \
-  --output-dir ./outputs \
-  --user-id me \
-  --steps 4 \
-  --cfg 1.0
-```
-
-Flags:
-- `--prompt` / `-p` — user request (Chinese or English; both work)
-- `--reference` / `-r` — input image path (repeatable; first one is the source to edit)
-- `--output-dir` / `-o` — where final PNGs land (default `./outputs`)
-- `--user-id` / `-u` — memory namespace (each user gets a separate history/profile under `data/memory/`)
-- `--steps` — KSampler steps (4 for Lightning LoRA; 20-30 without)
-- `--cfg` — classifier-free guidance (1.0 for Lightning; 7.0 without)
-- `--seed` — for reproducibility (default random)
-- `--negative` / `-n` — negative prompt
-- `--verbose` / `-v` — debug logging
-- `--trajectory` — dump full step-by-step JSON to stderr at the end
-
-### Python API
-
-```python
-import asyncio
-from agent import QwenImageAgent, UserContext
-
-async def main():
-    agent = QwenImageAgent()
-    user_ctx = UserContext(
-        prompt="Replace the person's clothes with the Uniqlo UT Gojo Satoru t-shirt",
-        reference_images=["/path/to/input.jpg"],
-        user_id="me",
-        steps=4,
-        cfg=1.0,
-    )
-    result = await agent.run(user_ctx, output_dir="./outputs")
-    print(f"Final image: {result.final_image_path}")
-    print(f"Feedback rounds: {len(result.feedback_history)}")
-    for step in result.trajectory:
-        print(step)
-
-asyncio.run(main())
-```
-
-### What the agent does (typical run, ~3 min)
-
-```
-[Phase 1: planning + grounding, ~40 s]
-   ├─ Information-level planning   (1 LLM call)
-   ├─ Memory grounding             (history + profile)
-   ├─ Reason grounding             (LLM, parallel with search)
-   ├─ Image search                 (3 English queries via Bing, ~5 s)
-   ├─ Download candidates          (~10 candidates, ~10 s)
-   ├─ Comparative VLM rerank       (one 5-image batch call, ~15 s)
-   ├─ Content-level planning       (intent classify + prompt template)
-   
-[Phase 2: image gen + feedback, ~90-130 s]
-   ├─ ComfyUI Qwen-Image-Edit 2511 + Lightning 4-step (multi-image edit)
-   ├─ VLM checklist evaluation
-   └─ Re-render if fail (up to MAX_FEEDBACK_ROUNDS)
-```
-
-### Streamlit multi-turn chat UI
-
-For interactive multi-turn editing ("draw a corgi", → "add a red bow tie",
-→ "now make it sunset"), use the chat UI. It chains each turn's output into
-the next turn's source automatically, and forwards full conversation history
-to Qwen3.5 via the new `__MESSAGES_JSON__` token so the LLM gets real
-multi-turn context.
+### TEXT_TO_IMAGE → Ideogram4
 
 ```bash
-pip install streamlit    # once, into the same env as the agent
-streamlit run streamlit_app.py
-# → Open http://localhost:8501 (or http://<your-host>:8501 from another machine)
+python main.py --prompt "一只猫在房顶，盯着屏幕"
+# Expect: 0 search questions, scenario=text_to_image, workflow=ideogram4_t2i.json
 ```
 
-`.streamlit/config.toml` already pins the defaults — `0.0.0.0:8501`, headless,
-no usage stats. Override per-launch with `--server.port 8555` etc.
+### SMART_TEXT_TO_EDIT → multi-image edit
 
-In the UI:
-- Type a prompt + (optional) image upload → press Enter.
-- The previous turn's output is automatically reused as the source when you
-  don't upload a new image. Toggle this off in the sidebar if you want each
-  prompt to stand alone.
-- Each assistant bubble has an "Agent log" expander showing every phase
-  transition for that turn.
-- Outputs land in `outputs/chat/`; uploads in `outputs/chat/uploads/`.
+```bash
+python main.py --prompt "孙笑川穿集英社优衣库联名五条悟短袖"
+# Expect: 2 image_search questions (subject + attribute), scenario=smart_text_to_edit,
+# workflow=qwen_image_edit_multi.json
+```
+
+### EDIT_WITH_USER_IMAGE → user image as source
+
+```bash
+python main.py --prompt "Redraw this photo in Van Gogh's Starry Night style" \
+               --reference /path/to/portrait.jpg
+# Expect: planner sees the user image (VLM-described), 1 image_search Q for the style,
+# scenario=edit_with_user_image, workflow=qwen_image_edit_multi.json
+```
 
 ---
 
 ## 10. What you'll see in `outputs/`
 
 ```
-outputs/qwen_edit_multi_00001_.png   # multi-image edit (when refs were found)
-outputs/qwen_edit_00001_.png         # single-image edit (when no refs)
+outputs/ideogram4_t2i_00001_.png      # pure T2I render
+outputs/qwen_edit_multi_00001_.png    # multi-image edit (subject + attribute)
+outputs/qwen_edit_00001_.png          # single-image edit (degraded from multi when no refs)
+outputs/last_trajectory.json          # full step-by-step trace of the most recent run
 ```
 
-The numeric suffix is ComfyUI's counter — it grows by 1 each run. PNG is lossless, resolution matches the input image.
-
-Reference images downloaded during grounding are kept under `data/search_refs/ref_NN.jpg` so you can see what the VLM picked.
+Reference images downloaded during grounding live under `data/search_refs/ref_<hash>.jpg` so you can see what the VLM picked.
 
 ---
 
@@ -363,22 +321,27 @@ All in `.env` (override per-run by exporting to shell first):
 
 | Var | Default | Effect |
 |---|---|---|
+| `VLM_BACKEND` | `llamacpp` | Pick the LLM/VLM. `transformers` = in-process 4B. |
 | `MAX_FEEDBACK_ROUNDS` | 3 | VLM checklist rounds. 0 = single render, fastest. |
 | `WEB_SEARCH_LIMIT` | 5 | Web text results per query |
 | `IMAGE_SEARCH_LIMIT` | 5 | Image candidates per query |
-| `WEB_SEARCH_DISABLE_DDG` | 1 | Skip DuckDuckGo (GFW + most local proxies fail); image search goes straight to Bing |
+| `WEB_SEARCH_DISABLE_DDG` | 1 | Skip DuckDuckGo (CN-friendly); image search goes straight to Bing |
 | `WEB_SEARCH_RETRIES` | 3 | Retries per DDG call before fallback (ignored when `DISABLE_DDG=1`) |
-| `MAX_DOWNLOADED_REFS` | 2 | How many top-ranked refs to pass to the multi-image edit workflow |
-| `RERANK_BATCH` | 5 | Max candidates per comparative VLM call |
-| `LLM_TEMPERATURE` | 0.7 | Default sampling temp for Qwen3.5 calls |
-| `QWEN35_OFFLOAD_AFTER_CALL` | 1 | Kill `llama-server` after every chat() call to free VRAM for image gen. 0 = keep weights resident. |
-| `QWEN35_IDLE_TIMEOUT` | 30 | When offload is off, auto-kill `llama-server` after N idle seconds. 0 = never. |
+| `MAX_DOWNLOADED_REFS` | 4 | Hard cap on downloaded reference images passed to renderer |
+| `MAX_DOWNLOADED_REFS_PER_QUESTION` | 1 | Top-N per image_search question (after per-question rerank) |
+| `RERANK_MAX` | 5 | Max candidates to score per question (one VLM call each) |
+| `IMAGE_RERANK_MIN_SCORE` | 6 | Drop all candidates for a Q when best score is below this (0-10) |
+| `LLAMACPP_CTX` | 32768 | llama-server context window. **Set to 8192 on 16 GB GPUs.** |
+| `LLAMACPP_NGL` | 99 | GPU layers. 99 = all on GPU. |
+| `LLAMACPP_EXTRA_ARGS` | `--jinja` | Extra CLI flags. Consider `--reasoning-preserve` for CoT models. |
+| `IDEOGRAM_API_KEY` | (empty) | When set + `IDEOGRAM_MAGIC_PROMPT_ENABLED=1`, T2I prompts get the JSON caption rewrite. |
+| `LLM_TEMPERATURE` | 0.7 | Default sampling temp for LLM calls |
 
 ---
 
 ## 12. Troubleshooting
 
-### `Qwen35Persistent` missing from `/object_info`
+### `Qwen35Native` missing from `/object_info`
 
 The custom node crashed at import. Check ComfyUI's startup log:
 
@@ -386,58 +349,62 @@ The custom node crashed at import. Check ComfyUI's startup log:
 tail -200 /home/USER/github/qwen-image-agent/logs/comfyui.log | grep -A5 qwen35
 ```
 
-Common cause: missing `httpx` in ComfyUI's venv. Fix:
+Common cause: missing `httpx` in ComfyUI's venv:
 
 ```bash
 /home/USER/miniconda3/envs/comfyui/bin/pip install httpx
 ```
 
-(Adjust the python path to whatever venv/conda env runs ComfyUI.)
+### llama-server crash during VLM call (HIP OOM at `hipblaslt.cpp`)
 
-### `RuntimeError: Event loop is closed` (in agent)
-
-Stale `httpx.AsyncClient` cached across event loops. Should not happen after `comfyui_client.py:http` was patched to recreate on loop change. If it does, file a bug with the traceback.
-
-### `RuntimeError: llama-server not reachable at http://127.0.0.1:8082`
-
-The agent-owned `llama-server` subprocess either failed to start or was killed. Check:
-
-```bash
-cat /tmp/qwen35-llama-server.log
+```
+Hip error: 'out of memory'(2) at .../hipblaslt.cpp:147
 ```
 
-Common causes:
-- Wrong model path in `.env` (`QWEN35_MODEL` doesn't exist)
-- Wrong binary (`QWEN35_LLBIN` not built with ROCm/CUDA support)
-- Port 8082 already in use by another process — change `QWEN35_PORT` (and update both processes)
-- You bypassed `QwenClient` and called `ComfyUIClient` directly — the Qwen35Persistent node is now an HTTP forwarder, not a spawner. Always go through `QwenClient` so `VLMServer` can manage the subprocess.
+Or, more insidiously, an `E allocating 248.10 MiB on device 0: cudaMalloc failed` line at startup that the server swallows — it'll look like it loaded fine, then crash on the first vision call.
 
-### `Value <X> smaller than min of 64: max_tokens` (HTTP 400)
+Cause: 27B LLM (~12 GB) + mmproj (~2 GB) + KV cache + vision encoder workspace don't fit alongside ComfyUI's residual VRAM. Fix:
 
-A planner/grounding call set `max_tokens` below the node's minimum. All call sites were already audited to use ≥ 64, but if you add a new one, don't go below.
+1. Drop context: `LLAMACPP_CTX=8192` (or 4096).
+2. Use one slot: pass `-np 1` via `LLAMACPP_EXTRA_ARGS="--jinja -np 1"` (or edit `run_webui.sh`).
+3. As a last resort, switch to `VLM_BACKEND=transformers` — the 4B model is much smaller and the multi-image VLM call is one batch.
+
+### Image rerank scores all 10/10 (over-generous)
+
+The Bing thumbnail-sized candidates can look "good enough" to a lenient VLM. Raise the bar by editing `IMAGE_RERANK_SINGLE_SYSTEM` in `agent/grounding.py` (be more strict on image size/resolution), or just raise `MAX_DOWNLOADED_REFS_PER_QUESTION` to give the renderer more options.
+
+### Image rerank drops all candidates (quality gate fired)
+
+The trajectory will show a `grounding.search.rerank_drop` step with the best score and threshold. If this fires on prompts you'd expect to have good search results, either:
+- Bing returned the wrong thing — check `data/search_refs/` for what came back.
+- The VLM is being too strict — lower `IMAGE_RERANK_MIN_SCORE`.
+
+When the gate fires, the router degrades naturally to single-image edit or Ideogram4 T2I — that's by design.
+
+### Ideogram Magic Prompt failed
+
+Check `agent.log` for `Ideogram Magic Prompt failed; rendering with the planner's plain prompt instead`. Causes:
+- `IDEOGRAM_API_KEY` missing or invalid.
+- `IDEOGRAM4_REPO_PATH` points at a non-existent or wrong-version ideogram4 repo (the client loads `magic_prompt.py` via importlib).
+- Network error reaching `api.ideogram.ai`.
+
+The agent continues with the planner's plain prompt; only quality is affected.
 
 ### Image search returns nothing
 
-- Check Bing is reachable: `curl -I https://cn.bing.com` should be 200
-- If you're outside CN and want DDG back: unset `WEB_SEARCH_DISABLE_DDG` in `.env`
-- The mihomo proxy at `127.0.0.1:7890` doesn't route DDG by default — fix mihomo's config or just leave DDG disabled
+- Verify Bing is reachable: `curl -I https://cn.bing.com` should be 200.
+- The mihomo proxy at `127.0.0.1:7890` doesn't route Bing by default — either fix mihomo's config, or leave `WEB_SEARCH_DISABLE_DDG=1` and rely on direct Bing access.
+- If you're outside CN and want DDG back: unset `WEB_SEARCH_DISABLE_DDG`.
 
-### OOM during image gen
+### Generated image has identity bleed (face changed when only clothes should change)
 
-The default `QWEN35_OFFLOAD_AFTER_CALL=1` already kills `llama-server` between calls so VRAM is freed for image gen. If you still see OOM:
-- Check no other process holds VRAM (`rocm-smi` / `nvidia-smi`)
-- Switch to Qwen3.5-4B GGUF (~3 GB)
-- If you set `QWEN35_OFFLOAD_AFTER_CALL=0`, the idle timer (`QWEN35_IDLE_TIMEOUT=30`) is your backstop — lower it if image gen overlaps with the resident LLM.
+The reference image probably contains a different person's face. Two fixes:
+1. The per-image VLM rerank penalizes this (`relevance ≤ 3 → final caps at 3`) — check `data/search_refs/` to see what got through.
+2. Set `MAX_DOWNLOADED_REFS_PER_QUESTION=1` to use a single, hand-trusted reference.
 
-### Every LLM call takes > 30 s
+### Workflow submission returns 400 (`Required input is missing: filename_prefix`)
 
-This is the cold-start cost of `QWEN35_OFFLOAD_AFTER_CALL=1` — `llama-server` is killed after each call, so every call pays the GGUF load. If your workflow clusters many LLM calls together, set `QWEN35_OFFLOAD_AFTER_CALL=0` to keep weights resident and rely on the idle timer instead.
-
-### Generated image has identity bleed (hair/face changed when only clothes should change)
-
-The reference image probably contains a different person's face/body. Two fixes:
-1. The comparative VLM rerank already penalizes this (`face_present` in the scoring rubric) — check `data/search_refs/` to see what got through
-2. Set `MAX_DOWNLOADED_REFS=1` to use a single, hand-trusted reference
+A `SaveImage` node lost its `filename_prefix` field (this happened to `ideogram4_t2i.json` once). Fix: open the workflow JSON and add `"filename_prefix": "prefix_name"` to the SaveImage node's `inputs`.
 
 ---
 
@@ -446,50 +413,51 @@ The reference image probably contains a different person's face/body. Two fixes:
 ```
 qwen-image-agent/
 ├── comfyui_nodes/
-│   └── qwen35_persistent/      # symlink into ComfyUI/custom_nodes/
-│       ├── __init__.py         # NODE_CLASS_MAPPINGS
-│       ├── server.py           # Qwen35HTTPClient (pure HTTP forwarder)
-│       ├── node.py             # Qwen35Persistent ComfyUI node
-│       └── README.md
+│   └── qwen35_native/            # symlink into ComfyUI/custom_nodes/
+│       ├── __init__.py           # HTTP routes /qwen35_native/{state,to_cpu,to_cuda,unload}
+│       ├── manager.py            # transformers model + torch offload
+│       └── node.py               # Qwen35Native ComfyUI node
 ├── agent/
-│   ├── core.py                 # QwenImageAgent orchestrator
-│   ├── planner.py              # Information / Content / Generation planning
-│   ├── grounding.py            # Reason / Search / Memory / Feedback grounding
-│   ├── qwen_client.py          # Qwen3.5 (text + vision) via ComfyUI HTTP; wraps each call with VLMServer lifecycle
-│   ├── vlm_server.py           # VLMServer: agent-owned llama-server subprocess + offload-on-call
-│   ├── comfyui_client.py       # ComfyUI HTTP client
-│   ├── web_search.py           # DDG (optional) + Bing image search
-│   ├── memory_store.py         # Per-user JSON memory
-│   └── state.py                # UserContext / AgentState / Trajectory
+│   ├── core.py                   # QwenImageAgent orchestrator + scenario routing
+│   ├── planner.py                # Information / Content / Generation planning
+│   ├── grounding.py              # Reason / Search / Memory / Feedback
+│   ├── qwen_client.py            # _BaseQwenClient + LlamaCpp / Transformers + factory
+│   ├── comfyui_client.py         # ComfyUI HTTP client
+│   ├── ideogram_client.py        # Ideogram Magic Prompt client
+│   ├── web_search.py             # DDG (optional) + Bing image search
+│   ├── memory_store.py           # per-user JSON memory
+│   └── state.py                  # UserContext / AgentState / Trajectory
 ├── workflows/
-│   ├── qwen35_text.json        # Qwen3.5 text-only inference → ShowText
-│   ├── qwen35_vision.json      # Qwen3.5 vision (1 image) → ShowText
-│   ├── qwen_image_edit.json    # Single-image Qwen-Image-Edit
-│   └── qwen_image_edit_multi.json  # Multi-image (TextEncodeQwenImageEditPlus)
+│   ├── qwen_image_edit.json            # single-image edit
+│   ├── qwen_image_edit_multi.json      # multi-image edit
+│   ├── ideogram4_t2i.json              # pure T2I
+│   ├── qwen35_text.json                # Qwen3.5 text → ShowText
+│   └── qwen35_vision.json              # Qwen3.5 vision → ShowText
 ├── data/
-│   ├── memory/<user_id>/       # JSON history + profile per user
-│   └── search_refs/            # Downloaded reference images (per run)
-├── outputs/                    # Generated PNGs
-├── logs/                       # agent.log + comfyui.log (when redirected)
-├── examples/
-│   └── demo.py                 # Example end-to-end call
-├── config.py                   # .env loader, typed Settings
-├── main.py                     # CLI entrypoint
-├── .env                        # Your local config (not in git)
-├── .env.example                # Template — copy to .env
-├── requirements.txt
-├── README.md                   # High-level overview
-└── TUTORIAL.md                 # This file
+│   ├── memory/<user_id>/         # JSON history + KB per user
+│   └── search_refs/              # downloaded reference images (per run)
+├── outputs/                      # generated PNGs + last_trajectory.json
+├── logs/                         # comfyui.log + llama-server.log
+├── examples/demo.py              # multi-image search-edit demo
+├── tests/                        # routing + pipeline decision tests
+├── config.py                     # .env loader, typed Settings
+├── main.py                       # CLI entrypoint
+├── streamlit_app.py              # Streamlit chat UI
+├── run_webui.sh                  # one-shot launcher
+├── .env.example
+├── AGENTS.md / PROGRESS.md / CLAUDE.md   # engineering docs
+├── README.md / TUTORIAL.md       # this file
+└── 2606.26907(.txt)              # reference paper
 ```
 
 ---
 
 ## 14. Next steps
 
-- Read `README.md` for the high-level architecture and how it maps to the paper
-- Read `comfyui_nodes/qwen35_persistent/README.md` for custom-node internals
-- To swap in a different LLM (e.g., Qwen3-32B), point `QWEN35_MODEL`/`QWEN35_MMPROJ` at new files — the rest of the stack doesn't change
-- To swap the image model, edit `workflows/qwen_image_edit.json` to point at a different `UNETLoader` checkpoint
+- Read `AGENTS.md` for engineering conventions, common pitfalls, and a "when you want to change X, look at Y" table.
+- Read `PROGRESS.md` for what's done vs in-flight.
+- To swap to a different LLM (e.g., Qwen3-32B), point `LLAMACPP_MODEL_PATH`/`LLAMACPP_MMPROJ_PATH` at new files — the rest of the stack doesn't change.
+- To swap the image model, edit the workflow JSON to point `UNETLoader` at a different checkpoint.
 
 If something breaks, the trajectory dump (`--trajectory` flag) + agent log (`-v`) is the fastest way to see where.
 
@@ -499,9 +467,9 @@ If something breaks, the trajectory dump (`--trajectory` flag) + agent log (`-v`
 
 # 教程 —— 部署并使用 Qwen-Image-Agent
 
-端到端的完整指南：安装依赖、接入 ComfyUI、用一条真实提示词跑通智能体。已在 AMD ROCm（RX 9070 XT，16 GB）上测试，在 NVIDIA CUDA 上按相同步骤同样可用。
+端到端的完整部署指南：装依赖、接 ComfyUI + llama-server、用真实提示词跑通智能体。已在 AMD ROCm（RX 9070 XT，16 GB）上测试，NVIDIA CUDA 按相同步骤也能用。
 
-总安装时间：约 30 分钟（主要花在下载模型上）。首次运行智能体：约 3 分钟（含模型冷启动加载与图像生成）。
+总安装时间：约 1 小时（主要花在下载模型上）。首次运行智能体：约 3 分钟（含模型冷启动 + 图像生成）。
 
 ---
 
@@ -509,16 +477,17 @@ If something breaks, the trajectory dump (`--trajectory` flag) + agent log (`-v`
 
 | 组件 | 用途 | 说明 |
 |---|---|---|
-| 显存 ≥ 16 GB 的 GPU | 跑 Qwen-Image-Edit FP8 | LLM 默认在 CPU 上跑，GPU 专门留给图像生成 |
-| 本地运行的 ComfyUI | 图像生成后端 + 到 llama-server 的 HTTP 转发层 | 已在 ROCm 7.2 / CUDA 12.x 上测试 |
-| `llama-server` 二进制文件 | 由 **agent 进程**拉起，跑 Qwen3.5 推理（默认 CPU 模式） | 需从 llama.cpp 源码编译 |
-| ≥ 8 核 CPU + 32 GB 内存 | 跑 Qwen3.5-9B Q4_K_M 的 CPU 推理 | 比 GPU 慢，但与 diffusion 模型和平共处 |
-| 约 30 GB 磁盘用于模型 | Qwen3.5 GGUF + mmproj + Qwen-Image-Edit FP8 + VAE + TE + LoRA | 具体文件见第 3 节 |
-| Python ≥ 3.10 | 运行智能体代码 | 已测试 3.13 |
+| 显存 ≥ 16 GB 的 GPU | Qwen-Image-Edit FP8 + 可选的 Qwen3.6-27B 都想住进来 | 24 GB+ 可以拆掉 VRAM 仲裁税 |
+| 本地运行的 ComfyUI | 图像生成后端；`VLM_BACKEND=transformers` 时还驻留 Qwen3.5-4B | 已在 ROCm 7.2 / CUDA 12.x 测试 |
+| `llama-server` 二进制 | 外部进程跑 Qwen3.6-27B（仅 `VLM_BACKEND=llamacpp` 时需要） | 从项目的 llama.cpp fork 编译 —— 见 §4 |
+| ≥ 8 核 CPU + 32 GB 内存 | parked 权重暂存在 host pinned RAM | 27B Q3_K_S parked 状态约占 12 GB |
+| 约 50 GB 磁盘 | Qwen-Image-Edit FP8 + VAE + TE + LoRA + Ideogram4 + Qwen3.6-27B GGUF + mmproj | 具体见 §3 |
+| Python ≥ 3.10 | 跑智能体代码 | 已测 3.13 |
 
 可选但推荐：
-- **你的网络能访问 Bing**（用于图像搜索；从国内可直连，无需代理）
-- **已安装 ComfyUI-Custom-Scripts（pysssss）** —— 提供 `ShowText|pysssss` 节点，通过 history API 输出 Qwen3.5 的文本结果
+- **网络能访问 Bing** —— 图像搜索直接走 Bing（国内可直连，无需代理）。
+- **ComfyUI-Custom-Scripts（pysssss）** —— 提供 `ShowText|pysssss`，让 Qwen3.5 文本输出通过 history API 暴露。
+- **Ideogram API key** —— 用于 Magic Prompt 改写，提升 Ideogram4 T2I 质量。到 https://developer.ideogram.ai/ 申请。
 
 ---
 
@@ -530,7 +499,7 @@ cd qwen-image-agent
 pip install -r requirements.txt
 ```
 
-`requirements.txt` 是刻意保持精简的（httpx、ddgs、python-dotenv、pydantic、Pillow）—— 智能体本身并不需要 torch。torch 存在于 ComfyUI 的虚拟环境中。
+`requirements.txt` 刻意精简（httpx、ddgs、python-dotenv、pydantic、Pillow、streamlit）—— 智能体本身不需要 torch。torch 在 ComfyUI 的 venv 里。
 
 ---
 
@@ -541,38 +510,48 @@ pip install -r requirements.txt
 ```
 models/
 ├── diffusion_models/
-│   └── Qwen_Image_Edit_2511_FP8_ComfyUI_FP8.safetensors   （约 10 GB）
+│   └── Qwen_Image_Edit_2511_FP8_ComfyUI_FP8.safetensors    （约 10 GB）
 ├── text_encoders/
-│   └── qwen_2.5_vl_7b_fp8_scaled.safetensors              （约 7 GB）
+│   └── qwen_2.5_vl_7b_fp8_scaled.safetensors               （约 7 GB）
 ├── vae/
-│   └── qwen_image_vae.safetensors                          （约 250 MB）
+│   └── qwen_image_vae.safetensors                           （约 250 MB）
 ├── loras/
 │   └── Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors   （约 80 MB）
+├── unet/
+│   └── ideogram4.safetensors                                （约 12 GB，仅纯 T2I 需要）
 └── LLM/
-    └── Qwen3.5-9B-GGUF/
-        ├── Qwen3.5-9B-Q4_K_M.gguf                          （约 5.7 GB）
-        └── mmproj-BF16.gguf                                 （约 880 MB）
+    ├── Qwen3.6-27B/                                          # VLM_BACKEND=llamacpp（默认）用
+    │   ├── Qwen3.6-27B-Q3_K_S.gguf                          （约 12 GB）
+    │   └── mmproj-BF16.gguf                                  （约 2 GB）
+    └── Qwen3.5-4B/                                           # VLM_BACKEND=transformers 用
+        ├── config.json
+        ├── model.safetensors（分片也行）
+        ├── tokenizer.json
+        ├── preprocessor_config.json
+        └── chat_template.jinja                               （BF16 总共约 9 GB）
 ```
 
 来源：
-- **Qwen-Image-Edit 2511 FP8**：在 Hugging Face 上搜索 `Qwen/Qwen-Image-Edit-2511`（FP8 ComfyUI 检查点）
-- **Lightning 4 步 LoRA**：社区上传的 `Qwen-Image-Edit-2511-Lightning-4steps`
-- **Qwen3.5-9B GGUF + mmproj**：`Qwen/Qwen3.5-9B-GGUF`（16 GB 显卡选 Q4_K_M；24 GB 以上可选 Q8_0）
+- **Qwen-Image-Edit 2511 FP8**：在 HuggingFace 上搜 `Qwen/Qwen-Image-Edit-2511`。
+- **Lightning 4 步 LoRA**：社区上传 `Qwen-Image-Edit-2511-Lightning-4steps`。
+- **Ideogram4**：HuggingFace `ideogram/ideogram4`（或项目本地的 `ideogram4` repo）。
+- **Qwen3.6-27B GGUF + mmproj**：`Qwen/Qwen3.6-27B-GGUF`（16 GB 显卡选 Q3_K_S；24 GB+ 可选 Q5_K_M）。
+- **Qwen3.5-4B BF16**：`Qwen/Qwen3.5-4B`（仅当用 transformers 后端时需要）。
 
-如果你的显存不足 16 GB，可换成 **Qwen3.5-4B GGUF**（Q4 约 3 GB）—— agent 拉起的子进程将占用 3 GB 而非 6 GB。
+同一时刻只需要**一个** LLM 目录。`.env` 默认指向 27B；只下了 4B 就在 `.env` 里改路径。
 
 ---
 
-## 4. 编译 `llama-server`
+## 4. 编译 `llama-server`（仅 `VLM_BACKEND=llamacpp` 时需要）
 
-Agent 进程会把 `llama-server`（llama.cpp 的常驻服务版）作为子进程拉起，以 OpenAI 兼容的 HTTP 协议提供 Qwen3.5 服务。生命周期完全由 agent 管理：每次 `QwenClient.chat*()` 调用默认走 `ensure_running() → call → stop()`，调用之间把 VRAM 让给 Qwen-Image-Edit。ComfyUI 现在只是 HTTP 转发层，不再 spawn / 管理 `llama-server`。
+`llama-server` 在独立进程里跑 Qwen3.6-27B + mmproj。Agent 通过 HTTP 驱动它，每次调用前后用自定义的 `/offload/{park,unpark}` 路由在 GPU 和 host pinned RAM 之间搬权重。**这两个路由上游 llama.cpp 没有** —— 必须用项目的 fork。
 
 ```bash
-git clone https://github.com/ggerov/llama.cpp
-cd llama.cpp
+git clone <你的 llama.cpp fork> /home/USER/github/llama.cpp
+cd /home/USER/github/llama.cpp
 
-# AMD ROCm
-cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGET=gfx1201  # 请按你的架构调整
+# AMD ROCm（RDNA4 / RX 9070 XT 示例 —— 按你的架构调 AMDGPU_TARGET）
+cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGET=gfx1201
 cmake --build build --target llama-server -j
 
 # NVIDIA CUDA
@@ -580,9 +559,15 @@ cmake -B build -DGGML_CUDA=ON
 cmake --build build --target llama-server -j
 ```
 
-编译产物在 `build/bin/llama-server`。记下它的绝对路径 —— 之后要把 `QWEN35_LLBIN` 设成它。
+编译产物在 `build/bin/llama-server`。在 `.env` 里把 `LLAMACPP_HOME` 设成 repo 根目录（启动脚本用 `$LLAMACPP_HOME/build/bin/llama-server`）。
 
-查询你的 AMD GPU 架构：`rocminfo | grep gfx`（常见值：RX 7900 为 `gfx1101`，RX 9070 为 `gfx1201`）。
+查 AMD GPU 架构：`rocminfo | grep gfx`（常见：RX 7900 → `gfx1101`，RX 9070 → `gfx1201`）。
+
+**LD_LIBRARY_PATH 坑**。HIP 版 `llama-server` 要用 build 目录里的 `libggml-hip.so` + `/opt/rocm/lib` 下的 `libamdhip64.so`。如果系统全局 `LD_LIBRARY_PATH` 里有老的 CPU-only llama.cpp（比如 `.bashrc` 加的），它会遮蔽新版本，导致 `--list-devices` 看不到 GPU。`run_webui.sh` 已经自动 prepend 了正确路径；手动启动时需要：
+
+```bash
+export LD_LIBRARY_PATH=/home/USER/github/llama.cpp/build/bin:/opt/rocm/lib:$LD_LIBRARY_PATH
+```
 
 ---
 
@@ -592,331 +577,294 @@ cmake --build build --target llama-server -j
 cp .env.example .env
 ```
 
-编辑 `.env`，至少核对以下内容：
+至少核对以下内容：
 
 ```dotenv
-# ComfyUI 的监听地址
+# ===== VLM 后端（Streamlit 侧边栏可运行时切换）=====
+# llamacpp     -> llama-server Qwen3.6-27B + mmproj（默认）
+# transformers -> ComfyUI 内进程 Qwen3.5-4B（Qwen35Native 节点）
+VLM_BACKEND=llamacpp
+
+# ===== ComfyUI =====
 COMFYUI_ENDPOINT=http://localhost:8188
 COMFYUI_TIMEOUT=1800
 
-# 你在第 4 节编译的 llama-server 二进制
-QWEN35_LLBIN=/home/USER/github/llama.cpp/build/bin/llama-server
-QWEN35_MODEL=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf
-QWEN35_MMPROJ=/home/USER/github/ComfyUI/models/LLM/Qwen3.5-9B-GGUF/mmproj-BF16.gguf
-QWEN35_HOST=127.0.0.1
-QWEN35_PORT=8082
-# 0 = LLM 在 CPU 上跑（默认；不与图像生成抢 VRAM）。
-# 设成 99 把 layer 放到 GPU，并打开下面的 offload 开关。
-QWEN35_NGL=0
-QWEN35_CTX=8192
-QWEN35_START_TIMEOUT=180
-QWEN35_IDLE_TIMEOUT=0   # 0 = CPU 模式下永不自动 kill
+# ===== llama-server =====
+LLAMACPP_HOST=127.0.0.1
+LLAMACPP_PORT=8081
+LLAMACPP_ENDPOINT=http://127.0.0.1:8081
+LLAMACPP_HOME=/home/USER/github/llama.cpp
+LLAMACPP_MODEL_PATH=/path/to/Qwen3.6-27B-Q3_K_S.gguf
+LLAMACPP_MMPROJ_PATH=/path/to/mmproj-BF16.gguf
+LLAMACPP_NGL=99
+# 16 GB 显卡：务必 8192 + 单 slot。默认 32k/4 slot 第一次 VLM 调用就 OOM。
+LLAMACPP_CTX=8192
+LLAMACPP_EXTRA_ARGS=--jinja
 
-# 仅在 QWEN35_NGL>0（GPU 模式）时生效。CPU 模式下是 no-op。
-QWEN35_OFFLOAD_AFTER_CALL=0
-QWEN35_FREE_COMFYUI_BEFORE_CALL=0
-
-# 采样默认值（会传给每一次 Qwen3.5 调用）
+# ===== Qwen 采样默认值 =====
 LLM_MAX_TOKENS=1024
 LLM_TEMPERATURE=0.7
 LLM_TOP_P=0.8
 LLM_TOP_K=20
 LLM_REPEAT_PENALTY=1.0
 
-# 反馈回路轮数（设为 0 可跳过自检，以提升速度）
+# ===== Agent =====
 MAX_FEEDBACK_ROUNDS=3
-
-# 图像搜索
 WEB_SEARCH_LIMIT=5
 IMAGE_SEARCH_LIMIT=5
-
-# 完全跳过 DuckDuckGo（国内友好；图像搜索直接走 Bing）
 WEB_SEARCH_DISABLE_DDG=1
+
+# ===== Ideogram Magic Prompt（可选，提升 T2I 质量）=====
+# IDEOGRAM_API_KEY 留空即禁用 —— agent 会回退到原始 planner prompt。
+IDEOGRAM_API_KEY=
+IDEOGRAM_MAGIC_PROMPT_ENABLED=1
+IDEOGRAM_MAGIC_PROMPT_ASPECT_RATIO=1:1
 ```
 
 ---
 
 ## 6. 把自定义节点软链接进 ComfyUI
 
-本仓库里的 `comfyui_nodes/qwen35_persistent/` 目录就是一个 ComfyUI 自定义节点。将其软链接过去，ComfyUI 即可加载：
+`comfyui_nodes/qwen35_native/` 是 ComfyUI 自定义节点。软链过去让它加载：
 
 ```bash
-ln -s $(pwd)/comfyui_nodes/qwen35_persistent \
-      /home/USER/github/ComfyUI/custom_nodes/qwen35_persistent
+ln -s $(pwd)/comfyui_nodes/qwen35_native \
+      /home/USER/github/ComfyUI/custom_nodes/qwen35_native
 ```
 
-（用软链接而非拷贝 —— 这样 `git pull` 的更新能直接生效。）
+（软链而不是拷贝 —— `git pull` 时更新自动生效。）
+
+这个节点既承载 in-process Qwen3.5-4B（transformers 后端），**也**注册 `/qwen35_native/{state,to_cpu,to_cuda,unload}` HTTP 路由 —— VRAM 仲裁握手要用。即使你只用 `VLM_BACKEND=llamacpp`，这个节点也得装上。
 
 ---
 
-## 7. 启动 ComfyUI
+## 7. 启动整套服务
 
-ComfyUI 必须**从本项目目录启动**，这样 `python-dotenv` 才能加载 `.env` —— 它只需要 `QWEN35_HOST` / `QWEN35_PORT`（用于知道 `llama-server` 在哪），但在这里 source `.env` 能让两个进程看到一致的值。
+### 一键启动（推荐）
 
 ```bash
-cd /home/USER/github/qwen-image-agent
-set -a && source .env && set +a   # 把环境变量导出到 shell
+./run_webui.sh
+```
 
+按需拉起 ComfyUI + llama-server，然后前台跑 `streamlit run streamlit_app.py`。常用 flag：
+- `--no-comfyui` / `--no-llamacpp` —— 假设该服务已在别处运行。
+- `--keep-comfyui` / `--keep-llamacpp` —— Streamlit 退出时不杀进程。
+
+### 手动启动（调试用）
+
+一个 shell 启 ComfyUI：
+
+```bash
 cd /home/USER/github/ComfyUI
 python main.py --listen 127.0.0.1 --port 8188 \
-  --output-directory /home/USER/github/qwen-image-agent/outputs \
-  --input-directory  /home/USER/github/qwen-image-agent/data/search_refs
+  --use-flash-attention --async-offload 2 --enable-dynamic-vram \
+  --supports-fp8-compute --default-hashing-function md5 --mmap-torch-files
 ```
 
-在另一个终端里，验证节点是否注册成功：
+另一个 shell 启 llama-server（仅 `VLM_BACKEND=llamacpp` 时）：
 
 ```bash
-curl -s http://127.0.0.1:8188/object_info/Qwen35Persistent | head -c 200
+GGML_CUDA_REGISTER_HOST=1 \
+LD_LIBRARY_PATH=/home/USER/github/llama.cpp/build/bin:/opt/rocm/lib:$LD_LIBRARY_PATH \
+/home/USER/github/llama.cpp/build/bin/llama-server \
+  -m $LLAMACPP_MODEL_PATH \
+  --mmproj $LLAMACPP_MMPROJ_PATH \
+  -ngl 99 -c 8192 -np 1 \
+  --host 127.0.0.1 --port 8081 \
+  --jinja
 ```
 
-应当看到形如 `"Qwen35Persistent": {"input": {"required": {...}}` 的 JSON。如果返回 `{}` 或为空，请查看 ComfyUI 的启动日志 —— 多半是 `qwen35_persistent/` 内部的 Python 导入错误。
+`GGML_CUDA_REGISTER_HOST=1` 启用 pinned host memory，让 park/unpark 走 PCIe DMA 而不是 malloc 拷贝。
+
+验证两个端点：
+
+```bash
+curl -s http://127.0.0.1:8188/system_stats | head -c 100   # ComfyUI
+curl -s http://127.0.0.1:8081/health                        # llama-server → {"status":"ok"}
+curl -s http://127.0.0.1:8188/qwen35_native/state           # 自定义节点注册了吗
+```
 
 ---
 
 ## 8. 首次运行（冒烟测试）
 
-`llama-server` 由 agent 进程拥有，所以冒烟测试必须走 `QwenClient`（它会在调用前 `VLMServer.ensure_running()`，调用后 `after_call()`）。直接调 `ComfyUIClient` 会失败，因为没人 spawn `llama-server`。
+### LLM 单调用冒烟（不渲染图）
 
 ```bash
 cd /home/USER/github/qwen-image-agent
-set -a && source .env && set +a   # agent 进程读取 QWEN35_* 来 spawn llama-server
 python -c "
 import asyncio
-from agent.comfyui_client import ComfyUIClient
-from agent.qwen_client import QwenClient
+from agent.qwen_client import make_qwen_client
 
 async def main():
-    async with ComfyUIClient() as comfy:
-        q = QwenClient(comfyui=comfy)
-        text = q.chat(
-            system='Reply in one short sentence.',
-            user='Say hi and tell me what 2+2 equals.',
-            temperature=0.3,
-            max_tokens=120,
-        )
-        print(text)
+    q = make_qwen_client('llamacpp')   # 或 'transformers'
+    print(q.chat(
+        system='Reply in one short sentence.',
+        user='Say hi and tell me what 2+2 equals.',
+        temperature=0.3,
+        max_tokens=120,
+    ))
 
 asyncio.run(main())
 "
 ```
 
-**预期结果**：约 30–60 秒（llama-server 冷启动 + 加载 GGUF + KSampler 冷缓存）。输出形如 `你好！2+2 等于 4。`。默认 `QWEN35_OFFLOAD_AFTER_CALL=1` 下，**每次调用都要承受这个冷启动** —— 子进程会在每次调用结束时被杀掉以释放 VRAM。
+**预期**：约 10–30 秒（parked 权重 → unpark）。输出形如 `Hello! 2+2 equals 4.`。
 
-如果出现 `RuntimeError: llama-server not reachable at http://127.0.0.1:8082 (agent must spawn it via VLMServer.ensure_running())`，说明 agent 启动子进程失败。查看 `/tmp/qwen35-llama-server.log`。
+如果 `:8081` 报 HTTP 错，看 llama-server 是否在跑。如果 unpark 时 OOM，把 `LLAMACPP_CTX` 调到 4096 再试。
 
-### 多轮冒烟测试
-
-Qwen3.5 后端同时支持 **多轮**对话 —— 直接传一个完整的 OpenAI 风格 `messages` 列表，模型就能记住前几轮的内容。快速验证：
+### 端到端跑一次
 
 ```bash
-cd /home/USER/github/qwen-image-agent
-set -a && source .env && set +a
-python -c "
-import asyncio
-from agent.comfyui_client import ComfyUIClient
-from agent.qwen_client import QwenClient
-
-async def main():
-    async with ComfyUIClient() as comfy:
-        q = QwenClient(comfyui=comfy)
-        out = q.chat_messages(messages=[
-            {'role': 'system', 'content': 'You are a terse assistant.'},
-            {'role': 'user', 'content': 'My favorite color is teal.'},
-            {'role': 'assistant', 'content': 'Got it — your favorite color is teal.'},
-            {'role': 'user', 'content': 'What is my favorite color? Answer with just the color name.'},
-        ], temperature=0.0, max_tokens=64)
-        print(out)
-
-asyncio.run(main())
-"
+python main.py --prompt "一只猫在房顶，盯着屏幕" --output-dir ./outputs --trajectory -v
 ```
 
-**预期结果**：输出 `Teal`（证明历史被正确保留）。如果返回的内容毫不相干，最常见的原因是旧的工作流文件丢了 `__MESSAGES_JSON__` token —— 检查 `workflows/qwen35_text.json` 里是否包含 `"messages_json": "__MESSAGES_JSON__"`。
+**预期阶段**（共约 3 分钟）：
+1. **信息层规划** —— 这条提示词出 0 题（猫 + 场景属通用常识）。
+2. **内容层规划 Path B** —— LLM 组装的长段。
+3. **Ideogram Magic Prompt** —— 改写成约 2 KB 的结构化 JSON caption。
+4. **渲染** —— Ideogram4 出图。
+5. **反馈 round 0** —— VLM 清单评估。失败则改 prompt 重渲染（最多 `MAX_FEEDBACK_ROUNDS` 轮）。
+
+完整轨迹看 `outputs/last_trajectory.json`。
 
 ---
 
-## 9. 端到端运行智能体
+## 9. 三个 scenario 都试一遍
 
-### 命令行
+Agent 把每条提示词分类到三个 scenario 之一。下面三条分别走通每条路径：
 
-```bash
-python main.py \
-  --prompt "Replace the person's clothes with the Uniqlo UT Gojo Satoru Shueisha 100th anniversary t-shirt" \
-  --reference /path/to/your/input.jpg \
-  --output-dir ./outputs \
-  --user-id me \
-  --steps 4 \
-  --cfg 1.0
-```
-
-参数说明：
-- `--prompt` / `-p` —— 用户请求（中英文均可，均可用）
-- `--reference` / `-r` —— 输入图像路径（可重复；第一张为待编辑的源图）
-- `--output-dir` / `-o` —— 最终 PNG 的输出目录（默认 `./outputs`）
-- `--user-id` / `-u` —— 记忆命名空间（每个用户在 `data/memory/` 下拥有独立的历史/画像）
-- `--steps` —— KSampler 步数（使用 Lightning LoRA 时为 4；不使用时 20–30）
-- `--cfg` —— 无分类器引导（classifier-free guidance，Lightning 用 1.0；不用 Lightning 时 7.0）
-- `--seed` —— 用于复现（默认随机）
-- `--negative` / `-n` —— 负面提示词
-- `--verbose` / `-v` —— 调试日志
-- `--trajectory` —— 运行结束时把完整的分步 JSON 输出到 stderr
-
-### Python API
-
-```python
-import asyncio
-from agent import QwenImageAgent, UserContext
-
-async def main():
-    agent = QwenImageAgent()
-    user_ctx = UserContext(
-        prompt="Replace the person's clothes with the Uniqlo UT Gojo Satoru t-shirt",
-        reference_images=["/path/to/input.jpg"],
-        user_id="me",
-        steps=4,
-        cfg=1.0,
-    )
-    result = await agent.run(user_ctx, output_dir="./outputs")
-    print(f"Final image: {result.final_image_path}")
-    print(f"Feedback rounds: {len(result.feedback_history)}")
-    for step in result.trajectory:
-        print(step)
-
-asyncio.run(main())
-```
-
-### 智能体的一次典型运行（约 3 分钟）会做什么
-
-```
-[阶段 1：规划 + 锚定，约 40 秒]
-   ├─ 信息层规划               （1 次 LLM 调用）
-   ├─ 记忆锚定                 （历史 + 画像）
-   ├─ 推理锚定                 （LLM，与搜索并行）
-   ├─ 图像搜索                 （经 Bing 的 3 条英文查询，约 5 秒）
-   ├─ 下载候选图               （约 10 张，约 10 秒）
-   ├─ 对比式 VLM 重排          （一次 5 图批量调用，约 15 秒）
-   ├─ 内容层规划               （意图分类 + 提示词模板）
-   
-[阶段 2：图像生成 + 反馈，约 90–130 秒]
-   ├─ ComfyUI Qwen-Image-Edit 2511 + Lightning 4 步（多图编辑）
-   ├─ VLM 清单评估
-   └─ 若不通过则重新渲染（最多 MAX_FEEDBACK_ROUNDS 轮）
-```
-
-### Streamlit 多轮聊天 UI
-
-需要交互式多轮编辑（"画一只柯基" → "再给它加个红蝴蝶结" → "改成日落场景"）时，用聊天 UI。它会自动把上一轮的输出作为下一轮的源图，并把完整的对话历史通过新的 `__MESSAGES_JSON__` token 透传给 Qwen3.5，让 LLM 拿到真正的多轮上下文。
+### TEXT_TO_IMAGE → Ideogram4
 
 ```bash
-pip install streamlit    # 装一次，进 agent 所在的同一个 env
-streamlit run streamlit_app.py
-# → 打开 http://localhost:8501（或从另一台机器访问 http://<your-host>:8501）
+python main.py --prompt "一只猫在房顶，盯着屏幕"
+# 预期：0 道搜索题，scenario=text_to_image，workflow=ideogram4_t2i.json
 ```
 
-`.streamlit/config.toml` 已经固定了默认值 —— `0.0.0.0:8501`、headless、关闭使用统计。需要临时覆盖可加 `--server.port 8555` 等。
+### SMART_TEXT_TO_EDIT → 多图编辑
 
-UI 内：
-- 输入提示词 + （可选）上传图片 → 回车提交。
-- 不上传新图时，会自动复用上一轮的输出作为源图。在侧边栏可以关掉这个开关，让每一轮独立。
-- 每个助手气泡下有 "Agent log" 折叠区，展示该轮每个阶段的进度。
-- 输出落在 `outputs/chat/`；上传图落在 `outputs/chat/uploads/`。
+```bash
+python main.py --prompt "孙笑川穿集英社优衣库联名五条悟短袖"
+# 预期：2 道 image_search 题（subject + attribute），scenario=smart_text_to_edit，
+# workflow=qwen_image_edit_multi.json
+```
+
+### EDIT_WITH_USER_IMAGE → 用户图作为源图
+
+```bash
+python main.py --prompt "Redraw this photo in Van Gogh's Starry Night style" \
+               --reference /path/to/portrait.jpg
+# 预期：planner 看见用户图（VLM 描述），1 道 image_search 题问风格，
+# scenario=edit_with_user_image，workflow=qwen_image_edit_multi.json
+```
 
 ---
 
 ## 10. `outputs/` 里会看到什么
 
 ```
-outputs/qwen_edit_multi_00001_.png   # 多图编辑（当找到参考图时）
-outputs/qwen_edit_00001_.png         # 单图编辑（当无参考图时）
+outputs/ideogram4_t2i_00001_.png      # 纯 T2I 渲染
+outputs/qwen_edit_multi_00001_.png    # 多图编辑（subject + attribute）
+outputs/qwen_edit_00001_.png          # 单图编辑（多图降级时出现）
+outputs/last_trajectory.json          # 最近一次运行的完整 step 轨迹
 ```
 
-数字后缀是 ComfyUI 的计数器 —— 每次运行加 1。PNG 为无损格式，分辨率与输入图一致。
-
-锚定阶段下载的参考图保存在 `data/search_refs/ref_NN.jpg`，便于查看 VLM 最终选中了哪些。
+锚定阶段下载的参考图保存在 `data/search_refs/ref_<hash>.jpg`，便于查看 VLM 最终选中了哪些。
 
 ---
 
 ## 11. 配置项一览
 
-全部位于 `.env`（运行前导出到 shell 即可按次覆盖）：
+全部在 `.env`（运行前导出到 shell 即可按次覆盖）：
 
 | 变量 | 默认值 | 作用 |
 |---|---|---|
+| `VLM_BACKEND` | `llamacpp` | 选 LLM/VLM。`transformers` = 进程内 4B。 |
 | `MAX_FEEDBACK_ROUNDS` | 3 | VLM 清单评估轮数。0 = 单次渲染，最快。 |
 | `WEB_SEARCH_LIMIT` | 5 | 每次查询的网页文本结果数 |
 | `IMAGE_SEARCH_LIMIT` | 5 | 每次查询的图像候选数 |
-| `WEB_SEARCH_DISABLE_DDG` | 1 | 跳过 DuckDuckGo（GFW + 多数本地代理均会失败）；图像搜索直接走 Bing |
-| `WEB_SEARCH_RETRIES` | 3 | 每次 DDG 调用在兜底前的重试次数（`DISABLE_DDG=1` 时忽略） |
-| `MAX_DOWNLOADED_REFS` | 2 | 传入多图编辑工作流的、排名最高的参考图数量 |
-| `RERANK_BATCH` | 5 | 每次对比式 VLM 调用的最大候选数 |
-| `LLM_TEMPERATURE` | 0.7 | Qwen3.5 调用的默认采样温度 |
-| `QWEN35_OFFLOAD_AFTER_CALL` | 1 | 每次 chat() 后杀掉 llama-server，把 VRAM 让给图像生成。0 = 保留权重常驻。 |
-| `QWEN35_IDLE_TIMEOUT` | 30 | offload 关闭时，空闲 N 秒后自动杀掉 llama-server。0 = 永不。 |
+| `WEB_SEARCH_DISABLE_DDG` | 1 | 跳过 DuckDuckGo（国内友好）；图像搜索直接走 Bing |
+| `WEB_SEARCH_RETRIES` | 3 | DDG 每次调用的重试次数（`DISABLE_DDG=1` 时忽略） |
+| `MAX_DOWNLOADED_REFS` | 4 | 传给渲染器的参考图总数硬上限 |
+| `MAX_DOWNLOADED_REFS_PER_QUESTION` | 1 | 每道 image_search 题保留的 Top-N |
+| `RERANK_MAX` | 5 | 每道题最多打几张候选（每张一次 VLM 调用） |
+| `IMAGE_RERANK_MIN_SCORE` | 6 | best score 低于此则整组丢弃（0-10） |
+| `LLAMACPP_CTX` | 32768 | llama-server 上下文窗口。**16 GB 显卡务必设为 8192。** |
+| `LLAMACPP_NGL` | 99 | GPU 层数。99 = 全部放 GPU。 |
+| `LLAMACPP_EXTRA_ARGS` | `--jinja` | 额外 CLI 参数。CoT 模型可考虑加 `--reasoning-preserve`。 |
+| `IDEOGRAM_API_KEY` | (空) | 配上 + `IDEOGRAM_MAGIC_PROMPT_ENABLED=1` 后，T2I prompt 走 JSON caption 改写 |
+| `LLM_TEMPERATURE` | 0.7 | LLM 调用的默认采样温度 |
 
 ---
 
 ## 12. 故障排查
 
-### `Qwen35Persistent` 未出现在 `/object_info` 中
+### `Qwen35Native` 未出现在 `/object_info`
 
-自定义节点在导入时崩溃。查看 ComfyUI 的启动日志：
+自定义节点导入崩了。看 ComfyUI 启动日志：
 
 ```bash
 tail -200 /home/USER/github/qwen-image-agent/logs/comfyui.log | grep -A5 qwen35
 ```
 
-常见原因：ComfyUI 的虚拟环境里缺少 `httpx`。修复：
+常见原因：ComfyUI 的虚拟环境缺 `httpx`：
 
 ```bash
 /home/USER/miniconda3/envs/comfyui/bin/pip install httpx
 ```
 
-（请按运行 ComfyUI 的 venv/conda 环境调整该 python 路径。）
+### llama-server 在 VLM 调用时崩（HIP OOM at `hipblaslt.cpp`）
 
-### `RuntimeError: Event loop is closed`（智能体中）
-
-跨事件循环复用了陈旧的 `httpx.AsyncClient`。在 `comfyui_client.py:http` 打补丁为「检测到循环变化即重建」后不应再出现。若仍出现，请附上 traceback 提交 issue。
-
-### `RuntimeError: llama-server not reachable at http://127.0.0.1:8082`
-
-agent 拥有的 `llama-server` 子进程启动失败 / 已被杀。检查：
-
-```bash
-cat /tmp/qwen35-llama-server.log
+```
+Hip error: 'out of memory'(2) at .../hipblaslt.cpp:147
 ```
 
-常见原因：
-- `.env` 中模型路径错误（`QWEN35_MODEL` 不存在）
-- 二进制不对（`QWEN35_LLBIN` 未用 ROCm/CUDA 编译）
-- 8082 端口已被其他进程占用 —— 更改 `QWEN35_PORT`（两个进程都要更新）
-- 你绕过了 `QwenClient` 直接调 `ComfyUIClient` —— Qwen35Persistent 节点现在是 HTTP 转发层，不再 spawn。永远走 `QwenClient`，让 `VLMServer` 来管子进程。
+或者更隐蔽的：启动时有一行 `E allocating 248.10 MiB on device 0: cudaMalloc failed`，但服务器假装加载成功 —— 第一次 vision 调用就崩。
 
-### `Value <X> smaller than min of 64: max_tokens`（HTTP 400）
+原因：27B LLM（~12 GB）+ mmproj（~2 GB）+ KV cache + 视觉编码器 workspace，加上 ComfyUI 残留显存，挤不下。修复：
 
-某次规划/锚定调用把 `max_tokens` 设得低于节点下限。所有调用点已审计为不低于 64，但若你新增调用点，请不要低于该值。
+1. 缩小 ctx：`LLAMACPP_CTX=8192`（或 4096）。
+2. 单 slot：通过 `LLAMACPP_EXTRA_ARGS="--jinja -np 1"`（或改 `run_webui.sh`）。
+3. 实在不行换 `VLM_BACKEND=transformers` —— 4B 小得多，多图 VLM 调用是 batch 也不崩。
+
+### 图像重排全是 10/10（VLM 太宽容）
+
+Bing 缩略图尺寸的候选对宽容的 VLM 来说"看起来都还行"。两种调法：
+- 改严 `agent/grounding.py::IMAGE_RERANK_SINGLE_SYSTEM`（对图像尺寸/分辨率更挑剔）。
+- 或调高 `MAX_DOWNLOADED_REFS_PER_QUESTION`，让渲染器有更多备选。
+
+### 图像重排丢弃所有候选（质量门触发）
+
+trajectory 里会有 `grounding.search.rerank_drop` step，含 best_score 与 threshold。如果你以为该有好的搜索结果却触发了：
+- Bing 返回了不对题的图 —— 看 `data/search_refs/` 实际下了什么。
+- VLM 太严 —— 调低 `IMAGE_RERANK_MIN_SCORE`。
+
+质量门触发后，路由会自然降级到单图编辑或 Ideogram4 T2I —— 这是设计行为。
+
+### Ideogram Magic Prompt 失败
+
+agent.log 里搜 `Ideogram Magic Prompt failed; rendering with the planner's plain prompt instead`。原因：
+- `IDEOGRAM_API_KEY` 没填或无效。
+- `IDEOGRAM4_REPO_PATH` 指向不存在或版本不对的 ideogram4 repo（客户端用 importlib 加载 `magic_prompt.py`）。
+- 到 `api.ideogram.ai` 网络不通。
+
+Agent 会用 planner 的原始 prompt 继续，只是质量打折。
 
 ### 图像搜索返回为空
 
-- 检查 Bing 是否可达：`curl -I https://cn.bing.com` 应返回 200
-- 若你在海外、想恢复 DDG：在 `.env` 中取消设置 `WEB_SEARCH_DISABLE_DDG`
-- `127.0.0.1:7890` 的 mihomo 代理默认不转发 DDG —— 修改 mihomo 配置，或保持 DDG 禁用
+- 确认 Bing 可达：`curl -I https://cn.bing.com` 应是 200。
+- `127.0.0.1:7890` 的 mihomo 默认不转发 Bing —— 修 mihomo 配置，或保持 `WEB_SEARCH_DISABLE_DDG=1` 走 Bing 直连。
+- 海外想恢复 DDG：取消设置 `WEB_SEARCH_DISABLE_DDG`。
 
-### 图像生成时 OOM
+### 生成图出现身份串扰（本应只改衣服，连脸都变了）
 
-默认 `QWEN35_OFFLOAD_AFTER_CALL=1` 已经在每次调用之间杀掉 llama-server，把 VRAM 让给图像生成。如果仍然 OOM：
-- 检查是否有其他进程占用 VRAM（`rocm-smi` / `nvidia-smi`）
-- 换用 Qwen3.5-4B GGUF（约 3 GB）
-- 如果你设了 `QWEN35_OFFLOAD_AFTER_CALL=0`，空闲计时器（`QWEN35_IDLE_TIMEOUT=30`）是兜底 —— 把它调短以避免和图像生成撞车。
+参考图里很可能含另一个人的脸。两种修复：
+1. 逐图 VLM 重排已对此惩罚（`relevance ≤ 3 → final caps at 3`）—— 看 `data/search_refs/` 哪些漏了进来。
+2. 设 `MAX_DOWNLOADED_REFS_PER_QUESTION=1`，只用一张你手动认可的参考图。
 
-### 每次 LLM 调用都要 30 秒以上
+### 工作流提交返回 400（`Required input is missing: filename_prefix`）
 
-这是 `QWEN35_OFFLOAD_AFTER_CALL=1` 的冷启动代价 —— llama-server 在每次调用后都被杀掉，所以每次都要重新加载 GGUF。如果你的工作流是连续多次 LLM 调用聚在一起，把 `QWEN35_OFFLOAD_AFTER_CALL` 设为 0 保留权重常驻，改用空闲计时器兜底。
-
-### 生成图出现身份串扰（本应只改衣服，却连发型/面部都变了）
-
-参考图里很可能含的是另一个人的脸/身体。两种修复方法：
-1. 对比式 VLM 重排已对此做惩罚（评分标准中的 `face_present`）—— 查看 `data/search_refs/`，看哪些漏了进来
-2. 设 `MAX_DOWNLOADED_REFS=1`，只用一张你手动认可的参考图
+某个 `SaveImage` 节点丢了 `filename_prefix` 字段（`ideogram4_t2i.json` 之前踩过）。修复：打开 workflow JSON，给 SaveImage 节点的 `inputs` 加上 `"filename_prefix": "prefix_name"`。
 
 ---
 
@@ -925,49 +873,50 @@ cat /tmp/qwen35-llama-server.log
 ```
 qwen-image-agent/
 ├── comfyui_nodes/
-│   └── qwen35_persistent/      # 软链接进 ComfyUI/custom_nodes/
-│       ├── __init__.py         # NODE_CLASS_MAPPINGS
-│       ├── server.py           # Qwen35HTTPClient（纯 HTTP 转发层）
-│       ├── node.py             # Qwen35Persistent ComfyUI 节点
-│       └── README.md
+│   └── qwen35_native/            # 软链到 ComfyUI/custom_nodes/
+│       ├── __init__.py           # HTTP 路由 /qwen35_native/{state,to_cpu,to_cuda,unload}
+│       ├── manager.py            # transformers 模型 + torch offload
+│       └── node.py               # Qwen35Native ComfyUI 节点
 ├── agent/
-│   ├── core.py                 # QwenImageAgent 编排器
-│   ├── planner.py              # 信息层 / 内容层 / 生成层规划
-│   ├── grounding.py            # 推理 / 搜索 / 记忆 / 反馈锚定
-│   ├── qwen_client.py          # 经 ComfyUI HTTP 调 Qwen3.5；每次调用挂 VLMServer 生命周期
-│   ├── vlm_server.py           # VLMServer：agent 拥有的 llama-server 子进程 + 用完就 offload
-│   ├── comfyui_client.py       # ComfyUI HTTP 客户端
-│   ├── web_search.py           # DDG（可选）+ Bing 图像搜索
-│   ├── memory_store.py         # 按用户的 JSON 记忆
-│   └── state.py                # UserContext / AgentState / Trajectory
+│   ├── core.py                   # QwenImageAgent 编排器 + scenario 路由
+│   ├── planner.py                # 信息层 / 内容层 / 生成层规划
+│   ├── grounding.py              # 推理 / 搜索 / 记忆 / 反馈锚定
+│   ├── qwen_client.py            # _BaseQwenClient + LlamaCpp / Transformers 子类 + 工厂
+│   ├── comfyui_client.py         # ComfyUI HTTP 客户端
+│   ├── ideogram_client.py        # Ideogram Magic Prompt 客户端
+│   ├── web_search.py             # DDG（可选）+ Bing 图像搜索
+│   ├── memory_store.py           # 按用户 JSON 记忆
+│   └── state.py                  # UserContext / AgentState / Trajectory
 ├── workflows/
-│   ├── qwen35_text.json        # Qwen3.5 纯文本推理 → ShowText
-│   ├── qwen35_vision.json      # Qwen3.5 视觉（1 张图）→ ShowText
-│   ├── qwen_image_edit.json    # 单图 Qwen-Image-Edit
-│   └── qwen_image_edit_multi.json  # 多图（TextEncodeQwenImageEditPlus）
+│   ├── qwen_image_edit.json            # 单图编辑
+│   ├── qwen_image_edit_multi.json      # 多图编辑
+│   ├── ideogram4_t2i.json              # 纯 T2I
+│   ├── qwen35_text.json                # Qwen3.5 文本 → ShowText
+│   └── qwen35_vision.json              # Qwen3.5 视觉 → ShowText
 ├── data/
-│   ├── memory/<user_id>/       # 每个用户的 JSON 历史 + 画像
-│   └── search_refs/            # 下载的参考图（按次）
-├── outputs/                    # 生成的 PNG
-├── logs/                       # agent.log + comfyui.log（重定向时）
-├── examples/
-│   └── demo.py                 # 端到端调用示例
-├── config.py                   # .env 加载器，带类型的 Settings
-├── main.py                     # 命令行入口
-├── .env                        # 你的本地配置（不入 git）
-├── .env.example                # 模板 —— 拷贝为 .env
-├── requirements.txt
-├── README.md                   # 高层概览
-└── TUTORIAL.md                 # 本文件
+│   ├── memory/<user_id>/         # 每个用户的 JSON 历史 + KB
+│   └── search_refs/              # 下载的参考图（按次）
+├── outputs/                      # 渲染 PNG + last_trajectory.json
+├── logs/                         # comfyui.log + llama-server.log
+├── examples/demo.py              # 多图搜索-编辑 demo
+├── tests/                        # 路由 + 流水线决策测试
+├── config.py                     # .env 加载器，typed Settings
+├── main.py                       # CLI 入口
+├── streamlit_app.py              # Streamlit 聊天 UI
+├── run_webui.sh                  # 一键启动器
+├── .env.example
+├── AGENTS.md / PROGRESS.md / CLAUDE.md   # 工程向文档
+├── README.md / TUTORIAL.md       # 本文件
+└── 2606.26907(.txt)              # 参考论文
 ```
 
 ---
 
 ## 14. 下一步
 
-- 阅读 `README.md`，了解整体架构及其与论文的对应关系
-- 阅读 `comfyui_nodes/qwen35_persistent/README.md`，了解自定义节点的内部实现
-- 若要换用其他 LLM（如 Qwen3-32B），把 `QWEN35_MODEL`/`QWEN35_MMPROJ` 指向新文件即可 —— 其余部分无需改动
-- 若要更换图像模型，编辑 `workflows/qwen_image_edit.json`，把 `UNETLoader` 指向另一个检查点
+- 读 `AGENTS.md`，了解工程约定、常见坑、"想改 X 先看 Y"对照表。
+- 读 `PROGRESS.md`，了解已完工 vs 进行中。
+- 换其他 LLM（如 Qwen3-32B）：改 `LLAMACPP_MODEL_PATH` / `LLAMACPP_MMPROJ_PATH` 指向新文件，其他不动。
+- 换图像模型：编辑对应 workflow JSON，把 `UNETLoader` 指向另一个 checkpoint。
 
-如果出问题，轨迹转储（`--trajectory` 参数）+ 智能体日志（`-v`）是定位故障点最快的方式。
+出问题时，trajectory 转储（`--trajectory` 参数）+ agent 日志（`-v`）是定位故障点最快的方式。

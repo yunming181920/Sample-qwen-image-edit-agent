@@ -39,6 +39,13 @@ class Settings:
     # Search
     web_search_limit: int = field(default_factory=lambda: int(os.getenv("WEB_SEARCH_LIMIT", "5")))
     image_search_limit: int = field(default_factory=lambda: int(os.getenv("IMAGE_SEARCH_LIMIT", "5")))
+    # Minimum VLM rerank score (0-10) for an image_search candidate to be
+    # used as a reference. When the BEST candidate for a question scores
+    # below this, ALL of that question's candidates are dropped and the
+    # render router degrades to single-image edit (if a user image exists)
+    # or pure T2I (Ideogram4). 6 = "barely passing" on the 0-10 rubric in
+    # IMAGE_RERANK_SYSTEM; tune up to be stricter, down to be laxer.
+    image_rerank_min_score: int = field(default_factory=lambda: int(os.getenv("IMAGE_RERANK_MIN_SCORE", "6")))
 
     # Workflow template — single-image Qwen-Image-Edit.
     workflow_path: str = field(default_factory=lambda: os.getenv(
@@ -52,14 +59,14 @@ class Settings:
         "WORKFLOW_MULTI_PATH",
         os.path.join(os.path.dirname(__file__), "workflows", "qwen_image_edit_multi.json"),
     ))
-    # Text-to-image workflow (no LoadImage) — used by the TEXT_TO_IMAGE
-    # scenario. Uses ComfyUI's EmptyImage node to provide a 1024x1024 black
-    # canvas; KSampler's denoise=1.0 ignores its pixels. Falls back to
-    # `workflow_path` (with the placeholder helper) if the file is missing
-    # or the model rejects empty inputs.
-    workflow_t2i_path: str = field(default_factory=lambda: os.getenv(
-        "WORKFLOW_T2I_PATH",
-        os.path.join(os.path.dirname(__file__), "workflows", "qwen_image_t2i.json"),
+    # Ideogram4 pure T2I workflow — the only T2I renderer. Qwen-Image-Edit
+    # T2I fallback was removed (Ideogram4 wins on photorealism and text
+    # rendering for pure T2I tasks). Defaults to steps=20 / cfg=7.0 main +
+    # 3.0 polish per the official V4_DEFAULT_20 preset. Tokens: __PROMPT__,
+    # __SEED__ only (no negative/steps/cfg — Ideogram4 ignores those).
+    workflow_ideogram4_path: str = field(default_factory=lambda: os.getenv(
+        "WORKFLOW_IDEOGRAM4_PATH",
+        os.path.join(os.path.dirname(__file__), "workflows", "ideogram4_t2i.json"),
     ))
     # Qwen3.5 inference workflows (text + vision). Substituted by QwenClient
     # and run through ComfyUI's HTTP API; both terminate in ShowText|pysssss.
@@ -93,6 +100,18 @@ class Settings:
     llamacpp_home:          str = field(default_factory=lambda: os.getenv("LLAMACPP_HOME", "/home/user/github/llama.cpp"))
     # Optional extra CLI flags passed to llama-server verbatim (e.g. "--jinja --reasoning-preserve").
     llamacpp_extra_args:    str = field(default_factory=lambda: os.getenv("LLAMACPP_EXTRA_ARGS", "--jinja"))
+
+    # Ideogram Magic Prompt — free hosted API at api.ideogram.ai that rewrites
+    # a plain prompt into Ideogram's structured JSON caption format. Used only
+    # on the TEXT_TO_IMAGE path before the local ideogram4_t2i workflow runs.
+    # Get a key at https://developer.ideogram.ai/ ; leave empty to disable.
+    ideogram_api_key:                   str = field(default_factory=lambda: os.getenv("IDEOGRAM_API_KEY", ""))
+    ideogram_magic_prompt_enabled:      bool = field(default_factory=lambda: os.getenv("IDEOGRAM_MAGIC_PROMPT_ENABLED", "1") not in ("0", "false", "False", ""))
+    ideogram_magic_prompt_aspect_ratio: str = field(default_factory=lambda: os.getenv("IDEOGRAM_MAGIC_PROMPT_ASPECT_RATIO", "1:1"))
+    # Path to the local Ideogram4 repo — used to load magic_prompt.py via an
+    # isolated import that bypasses the package's heavy __init__.py (which
+    # pulls torch + bitsandbytes). Defaults to /home/user/github/ideogram4.
+    ideogram4_repo_path:                str = field(default_factory=lambda: os.getenv("IDEOGRAM4_REPO_PATH", "/home/user/github/ideogram4"))
 
 
 settings = Settings()

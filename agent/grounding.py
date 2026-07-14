@@ -244,6 +244,43 @@ Return JSON:
 Output exactly N entries — one per candidate. Use the original 0-based index.
 """
 
+# Single-image variant used when we must score candidates one VLM call at a
+# time. Multi-image batch encoding in the 27B vision encoder OOMs on a
+# 16GB GPU when the LLM is also resident — one-image-per-call keeps peak
+# VRAM for the clip encoder ~1.5GB. The scoring rubric is identical to
+# IMAGE_RERANK_SYSTEM; only the I/O shape differs.
+IMAGE_RERANK_SINGLE_SYSTEM = """\
+You score ONE candidate image as a visual reference for the target query.
+
+CRITICAL: Score by whether the image ACTUALLY SHOWS what the target query asks
+about — not by aesthetic quality or "design feel". A polished image of an
+unrelated subject is NOT a useful reference even if it looks pretty.
+
+Step 1 — Identify what the query is asking for. Examples:
+  - "design of the Uniqlo Gojo Satoru t-shirt"       → must SHOW a t-shirt with Gojo on it
+  - "appearance of Link in Tears of the Kingdom"     → must SHOW Link (TOTK version)
+  - "Van Gogh's Starry Night"                        → must SHOW the actual painting
+If the query mentions a NAMED ENTITY (character, brand, person, landmark),
+the image must visibly contain that entity.
+
+Step 2 — Score (each 0-10):
+  relevance   10 = image visibly shows the exact named entity / item asked for;
+              5 = related but wrong entity;
+              0 = totally unrelated.
+              STRICT: a polished image of the WRONG subject scores ≤ 3.
+  cleanliness 10 = clean product shot / clear solo subject on neutral bg;
+              lower if cluttered, small, or has unrelated people's faces.
+              For garment queries, prefer flat-lay / mannequin / model-in-product-shot.
+              For character queries, prefer official art or clean solo render.
+  clarity     10 = sharp, high-res, unobstructed; lower for blurry / watermarked.
+
+Final score = min(relevance, cleanliness, clarity). HARD RULE: if relevance ≤ 3,
+final score caps at 3 regardless of cleanliness/clarity (a clean image of the
+wrong thing is still the wrong thing).
+
+Return JSON: {"score": <int 0-10>, "reason": "<short str — mention if the image shows the named entity or NOT>"}
+"""
+
 
 class SearchGrounding:
     def __init__(
@@ -311,12 +348,58 @@ class SearchGrounding:
                 local_by_url = self._download_candidates(urls_for_q[:cap_per_question])
                 if not local_by_url:
                     continue
-                selected = self._rerank(q.question, local_by_url)
-                if not selected:
+                selected_with_scores, vlm_scored = self._rerank(q.question, local_by_url)
+                if not selected_with_scores:
                     continue
+
+                # Quality gate: when the VLM actually scored the candidates,
+                # drop this entire question's refs if the best score is below
+                # the threshold. The render router in core.run() then degrades
+                # naturally — single-image edit when the user uploaded an
+                # image, or Ideogram4 pure T2I when they didn't. We do NOT
+                # drop on vlm_scored=False (VLM call failed / disabled): in
+                # that case we have no score signal, so falling back to the
+                # top-by-search-rank candidates is still better than zero.
+                if vlm_scored:
+                    best_score = selected_with_scores[0][1]
+                    if best_score < settings.image_rerank_min_score:
+                        logger.info(
+                            f"image_search drop: question={q.question!r} "
+                            f"best_score={best_score} < "
+                            f"threshold={settings.image_rerank_min_score}; "
+                            f"discarding {len(selected_with_scores)} candidate(s) "
+                            f"— router will degrade to single-image/T2I"
+                        )
+                        state.trajectory.add(
+                            action="grounding.search.rerank_drop",
+                            description=(
+                                f"dropped image_search results: best VLM "
+                                f"score {best_score} < threshold "
+                                f"{settings.image_rerank_min_score}"
+                            ),
+                            inputs={
+                                "question": q.question,
+                                "image_role": q.image_role.value,
+                            },
+                            outputs={
+                                "best_score": best_score,
+                                "threshold": settings.image_rerank_min_score,
+                                "candidates_seen": len(selected_with_scores),
+                                "all_scores": [s for _, s in selected_with_scores],
+                            },
+                        )
+                        continue
+                    # Filter out any sub-threshold stragglers (only matters
+                    # when MAX_DOWNLOADED_REFS_PER_QUESTION > 1).
+                    selected_with_scores = [
+                        (u, s)
+                        for u, s in selected_with_scores
+                        if s >= settings.image_rerank_min_score
+                    ]
+
                 # Keep the top-N per question (default 1).
-                keep = selected[:MAX_DOWNLOADED_REFS_PER_QUESTION]
-                for u in keep:
+                keep = selected_with_scores[:MAX_DOWNLOADED_REFS_PER_QUESTION]
+                for u, _ in keep:
                     if u not in local_by_url:
                         continue
                     local_path = local_by_url[u]
@@ -409,86 +492,105 @@ class SearchGrounding:
             logger.warning(f"keyword extraction failed ({e}); using raw question")
         return [question]
 
-    def _rerank(self, question: str, local_by_url: Dict[str, str]) -> List[str]:
-        """One multi-image VLM call to rank all candidates comparatively.
+    def _rerank(
+        self, question: str, local_by_url: Dict[str, str]
+    ) -> tuple[list[tuple[str, int]], bool]:
+        """Score each candidate with ONE single-image VLM call.
 
         `local_by_url` maps each candidate URL to a downloaded local path.
-        Returns up to MAX_DOWNLOADED_REFS URLs in priority order.
 
-        ComfyUI + Qwen3.5 caps practical batch sizes around 5-8 images per
-        call (more than that and the OpenAI vision payload gets huge / model
-        attention degrades). When we have more candidates than the cap, send
-        only the first N (they're already in search-rank order from Bing).
+        Returns ``(sorted_url_score_pairs, vlm_scored)``:
+          - ``sorted_url_score_pairs`` is a list of ``(url, score)`` in
+            descending score order. Length ≤ ``MAX_DOWNLOADED_REFS``.
+          - ``vlm_scored`` is True when at least one candidate got a real
+            VLM score. False when the VLM is disabled or every per-image
+            call failed — entries then carry score = -1 so the caller can
+            tell they're unverified.
+
+        Why one-image-per-call instead of a comparative batch? The 27B
+        vision encoder's clip_image_batch_encode allocates a hipblaslt
+        workspace that scales with batch size; with batch=5 on a 16GB
+        card alongside the resident 27B LLM, the workspace allocation
+        OOMs and crashes llama-server. Single-image calls cap the vision
+        encoder's peak VRAM ~1.5GB and survive. The cost is N sequential
+        VLM calls instead of 1, ~10s each.
         """
         if not local_by_url:
-            return []
+            return [], False
         urls = list(local_by_url.keys())
 
         if not self.vlm.enabled:
             logger.warning(
                 f"Image search rerank for {question!r}: VLM disabled, returning top results without judging relevance"
             )
-            return urls[:MAX_DOWNLOADED_REFS]
+            return [(u, -1) for u in urls[:MAX_DOWNLOADED_REFS]], False
 
-        # Cap candidates per VLM call. Higher = better recall but slower + the
-        # model loses attention on each image as N grows.
-        RERANK_BATCH = int(os.getenv("RERANK_BATCH", "5"))
-        urls_to_score = urls[:RERANK_BATCH]
-        local_paths = [local_by_url[u] for u in urls_to_score]
+        # Cap how many candidates to score. Search rank order already biases
+        # toward the most likely-good results, so we don't need to score
+        # everything Bing returned.
+        RERANK_MAX = int(os.getenv("RERANK_MAX", "5"))
+        urls_to_score = urls[:RERANK_MAX]
 
-        try:
-            data = self.vlm.chat_json_sync(
-                system=IMAGE_RERANK_SYSTEM,
-                prompt=(
-                    f"Target reference: {question}\n\n"
-                    f"Rank these {len(urls_to_score)} candidate images. "
-                    f"Indices are 0..{len(urls_to_score)-1} in the order shown."
-                ),
-                images=local_paths,
-                temperature=0.0,
-                max_tokens=400,
-            )
-        except Exception as e:
-            logger.warning(f"VLM comparative rerank failed ({e}); falling back to top by search rank")
-            return urls_to_score[:MAX_DOWNLOADED_REFS]
-
-        # Parse the ranking: a list of {index, score, reason} entries.
-        ranking = data.get("ranking") or []
-        scored: List[tuple[int, int]] = []  # (score, original_index)
-        seen_indices: set[int] = set()
-        for entry in ranking:
+        scored: List[tuple[int, str]] = []  # (score, url)
+        any_vlm_success = False
+        for idx, url in enumerate(urls_to_score):
+            local_path = local_by_url[url]
             try:
-                idx = int(entry.get("index", -1))
-                score = int(entry.get("score", 0))
-            except (TypeError, ValueError):
+                data = self.vlm.chat_json_sync(
+                    system=IMAGE_RERANK_SINGLE_SYSTEM,
+                    prompt=(
+                        f"Target reference: {question}\n\n"
+                        f"Score this single candidate image."
+                    ),
+                    images=[local_path],
+                    temperature=0.0,
+                    max_tokens=150,
+                )
+                score = int(data.get("score", 0))
+                reason = (data.get("reason") or "").strip()[:140]
+                any_vlm_success = True
+                logger.info(
+                    f"rerank [{question[:60]}] candidate[{idx}] "
+                    f"{url[:80]} -> score {score}: {reason}"
+                )
+                scored.append((score, url))
+            except Exception as e:
+                logger.warning(
+                    f"VLM single-image rerank failed for candidate {idx} "
+                    f"({url[:80]}): {e}; skipping"
+                )
                 continue
-            if not (0 <= idx < len(urls_to_score)) or idx in seen_indices:
-                continue
-            seen_indices.add(idx)
-            scored.append((score, idx))
-            logger.debug(
-                f"rerank candidate[{idx}] {urls_to_score[idx][:80]} -> score {score}"
-            )
 
-        # Sort by score desc, take top-N. If the model returned no parseable
-        # entries, fall back to top by search rank.
         if not scored:
-            logger.warning("rerank: no parseable entries; falling back to search rank")
-            return urls_to_score[:MAX_DOWNLOADED_REFS]
+            return [], False
 
         scored.sort(reverse=True)
-        return [urls_to_score[idx] for _, idx in scored[:MAX_DOWNLOADED_REFS]]
+        return (
+            [(url, score) for score, url in scored[:MAX_DOWNLOADED_REFS]],
+            any_vlm_success,
+        )
 
 
 # =====================================================================
 # Memory Grounding
 # =====================================================================
 
-PROFILE_EXTRACT_SYSTEM = """\
-You extract persistent user attributes (name, profession, preferences, recurring
-style cues) from a single user message. Return JSON: {"updates": {key: value}}.
-Only include items that are likely to remain true across future turns.
-"""
+# NOTE: User-profile extraction was removed (2026-07-14). The previous design
+# parsed every prompt for "persistent preferences" and merged them into a
+# profile.json that was then injected into every subsequent planner call.
+# In practice the LLM couldn't distinguish "the subject of this generation"
+# from "the user's durable taste", so profile fields like
+# `style_preference: "集英社优衣库联名五条悟短袖"` from an old edit task
+# contaminated prompts for completely unrelated requests. The downside
+# (polluting a hand-crafted prompt) outweighed the upside (remembering a
+# weak preference signal), so the whole profile pipeline is gone.
+#
+# What remains in MemoryGrounding:
+#   - Conversation history (last 6 turns, naturally bounded, multi-turn only)
+#   - Optional text KB (still available via MemoryStore, currently unused)
+#
+# If a future design needs persistent user intent, prefer an explicit channel
+# (e.g. a /preference command) over auto-extraction.
 
 
 class MemoryGrounding:
@@ -499,38 +601,21 @@ class MemoryGrounding:
     def ground(self, state: AgentState) -> MemoryContext:
         user_id = state.user_context.user_id
         history = self.store.get_history(user_id, limit=6)
-        profile = self.store.get_profile(user_id)
         kb_excerpt = self.store.select_relevant(user_id, state.user_context.prompt, max_items=5)
 
         ctx = MemoryContext(
             history_snippets=[f"({t.role}) {t.content[:160]}" for t in history[:-1]],
-            user_profile=profile.attributes,
             kb_excerpts=kb_excerpt,
         )
         state.memory = ctx
         state.trajectory.add(
             action="grounding.memory",
-            description=f"loaded {len(history)} history turns, {len(profile.attributes)} profile attrs",
+            description=f"loaded {len(history)} history turns",
             outputs={
                 "history_count": len(history),
-                "profile": profile.attributes,
                 "kb_keys": list(kb_excerpt.keys()),
             },
         )
-
-        # Asynchronously extract profile updates from the current user message.
-        try:
-            data = self.llm.chat_json(
-                system=PROFILE_EXTRACT_SYSTEM,
-                user=state.user_context.prompt,
-                temperature=0.0,
-                max_tokens=200,
-            )
-            updates = data.get("updates") or {}
-            if isinstance(updates, dict) and updates:
-                self.store.update_profile(user_id, {str(k): str(v) for k, v in updates.items()})
-        except Exception as e:
-            logger.warning(f"profile extraction failed ({e})")
 
         return ctx
 

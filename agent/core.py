@@ -37,6 +37,7 @@ from agent.grounding import (
 from agent.memory_store import MemoryStore
 from agent.planner import ContentPlanner, GenerationPlanner, InformationPlanner
 from agent.qwen_client import QwenClient, make_qwen_client
+from agent.ideogram_client import IdeogramMagicPromptClient
 from agent.state import (
     AgentState,
     ContextQuestion,
@@ -83,6 +84,12 @@ class QwenImageAgent:
         self.memory_g = MemoryGrounding(self.qwen, self.memory_store)
         self.feedback_g = FeedbackGrounding(self.qwen, self.qwen)
 
+        # Ideogram Magic Prompt — free hosted API that expands the rewritten
+        # prompt into Ideogram's structured JSON caption. Only fires on the
+        # TEXT_TO_IMAGE path; `enabled` is False when no API key is set or
+        # the ideogram4 repo isn't available, so failures degrade gracefully.
+        self.ideogram_mp = IdeogramMagicPromptClient()
+
     async def run(
         self,
         user_context: UserContext,
@@ -116,6 +123,12 @@ class QwenImageAgent:
 
         # 3. Content-level Planning
         self.content_planner.assemble(state)
+
+        # 3b. Ideogram Magic Prompt enhancement — only on the pure T2I path
+        # where we'll use the local ideogram4_t2i workflow. The hosted API
+        # rewrites the planner's already-good prompt into Ideogram's JSON
+        # caption format, which the Ideogram4 model is trained on.
+        self.maybe_enhance_prompt_with_magic_prompt(state)
 
         # ============================================================
         # PHASE 2: Render + feedback loop
@@ -224,14 +237,58 @@ class QwenImageAgent:
         search_task = loop.run_in_executor(None, self.search_g.ground, state)
         await asyncio.gather(reason_task, search_task)
 
+    def maybe_enhance_prompt_with_magic_prompt(self, state: AgentState) -> Optional[str]:
+        """Rewrite `state.current_prompt` via Ideogram Magic Prompt when applicable.
+
+        Only fires when ALL of:
+          - scenario is TEXT_TO_IMAGE (the path that uses ideogram4_t2i)
+          - the Ideogram4 workflow file exists (so the JSON caption will be
+            consumed by a model that actually understands it)
+          - magic-prompt is enabled in settings and an API key is configured
+
+        On any failure (network, auth, bad response), logs a warning and
+        leaves `state.current_prompt` untouched so the render proceeds with
+        the planner's plain rewritten prompt. Returns the enhanced prompt
+        (or None when skipped/failed).
+        """
+        if state.scenario != Scenario.TEXT_TO_IMAGE:
+            return None
+        ideo_wf = getattr(settings, "workflow_ideogram4_path", None)
+        if not (ideo_wf and Path(ideo_wf).exists()):
+            return None
+        if not self.ideogram_mp.enabled:
+            return None
+
+        original = state.current_prompt or ""
+        try:
+            enhanced = self.ideogram_mp.expand(original)
+        except Exception as e:
+            logger.warning(
+                f"Ideogram Magic Prompt failed; rendering with the planner's "
+                f"plain prompt instead. Error: {e}"
+            )
+            return None
+        if not enhanced:
+            logger.warning("Ideogram Magic Prompt returned empty; using plain prompt.")
+            return None
+        logger.info(
+            f"Ideogram Magic Prompt enhanced prompt "
+            f"({len(original)} chars -> {len(enhanced)} chars)"
+        )
+        state.current_prompt = enhanced
+        return enhanced
+
     def _route_by_scenario(
         self, state: AgentState
     ) -> tuple[str, Optional[str], list[str]]:
         """Pick (workflow_path, source_image_path, extra_image_paths) per scenario.
 
-        - TEXT_TO_IMAGE: dedicated T2I workflow (no LoadImage). source=None,
-          extras=[]. Caller's render() handles placeholder fallback if the
-          T2I workflow file is missing or the model rejects empty latents.
+        - TEXT_TO_IMAGE: Ideogram4 pure T2I workflow (no LoadImage). source=None,
+          extras=[]. The legacy Qwen-Image-Edit T2I fallback was removed —
+          Ideogram4 wins on pure text-to-image across photorealism and text
+          rendering, so the fallback only added complexity without upside.
+          If `workflow_ideogram4_path` is missing we degrade to the single-image
+          edit workflow (which still works with a placeholder image + denoise=1).
         - EDIT_WITH_USER_IMAGE: user_image as source; if search found ≥1
           attribute ref, use the multi workflow with that as extra.
         - SMART_TEXT_TO_EDIT: subject image → source; attribute image(s) →
@@ -239,7 +296,6 @@ class QwenImageAgent:
         """
         single = settings.workflow_path
         multi = settings.workflow_multi_path
-        t2i = getattr(settings, "workflow_t2i_path", None)
 
         user_ref = _first_ref(state.user_context.reference_images)
         by_role = state.search.images_by_role  # {"subject": path, "attribute": path}
@@ -249,8 +305,12 @@ class QwenImageAgent:
         ]
 
         if state.scenario == Scenario.TEXT_TO_IMAGE:
-            workflow = t2i if (t2i and Path(t2i).exists()) else single
-            return workflow, None, []
+            ideo = getattr(settings, "workflow_ideogram4_path", None)
+            if ideo and Path(ideo).exists():
+                return ideo, None, []
+            # Last-resort degrade: use the single-image edit workflow with a
+            # placeholder (render() injects one when input_image_path=None).
+            return single, None, []
 
         if state.scenario == Scenario.EDIT_WITH_USER_IMAGE:
             extras = attribute_paths[:2]
@@ -271,9 +331,13 @@ class QwenImageAgent:
             # Only subject found (e.g., "draw Spiderman") — single-image edit
             # treating the subject image as the canvas to refine.
             return single, subject_path, []
-        # Planner raised image_search but nothing survived grounding — degrade.
-        workflow = t2i if (t2i and Path(t2i).exists()) else single
-        return workflow, None, []
+        # Planner raised image_search but nothing survived grounding — degrade
+        # to Ideogram4 pure T2I (or single-edit with placeholder if Ideogram4
+        # workflow file is missing).
+        ideo = getattr(settings, "workflow_ideogram4_path", None)
+        if ideo and Path(ideo).exists():
+            return ideo, None, []
+        return single, None, []
 
 
 def _first_ref(refs: List[str]) -> Optional[str]:

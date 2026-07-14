@@ -82,39 +82,102 @@ Return JSON: {"questions": [{"question": str, "route": str, "rationale": str, "i
 Guidelines:
   - Be precise. "What is the closing price of AMZN on 2023-08-04?" beats "stock info?".
   - Prefer reasoning over search when the fact is well-known commonsense.
-  - DECOMPOSE FIRST, THEN ROUTE. Before routing, list every distinct named visual
-    entity in the request that the renderer cannot synthesize from text alone, and
-    emit ONE image_search question PER such entity. Examples of entities that ALWAYS
-    need their own image_search query:
-      * Named characters from games/anime/movies ("TOTK Link", "Gojo Satoru",
-        "Kingdom Hearts Sora") — each character gets its own query.
-      * Branded products / collab items / specific clothing designs
-        ("Uniqlo UT Gojo Satoru t-shirt", "Nike Air Jordan 1 Chicago") — the
-        product gets its own query.
-      * Logos, landmarks, packaging, posters, official artwork.
-    A multi-entity edit (e.g., "character X wearing Y", "X redrawn in style of Y",
-    "X holding Y") almost ALWAYS needs SEPARATE image_search queries — one query
-    for X (the subject) and one for Y (the attribute/style/object). A single query
-    will not return both, and the renderer cannot combine what it has not seen.
-  - ROLE EXAMPLES:
-      "TOTK Link wearing Uniqlo Gojo t-shirt"
-        → Q1 (image_search, role=subject)   "What does TOTK Link look like?"
-        → Q2 (image_search, role=attribute) "What is the design of the Uniqlo Gojo t-shirt?"
-      "Redraw my photo in Van Gogh's Starry Night style"
-        → Q1 (image_search, role=attribute) "Visual reference of Van Gogh's Starry Night"
-        (subject = user's photo; no image_search needed for it)
-      "Spiderman"
-        → Q1 (image_search, role=subject)   "What does Spiderman look like?"
-      "Draw the Eiffel Tower at sunset"
-        → Q1 (image_search, role=subject)   "Visual reference of the Eiffel Tower"
-  - Route to image_search whenever the user references a specific named visual that
-    the renderer cannot reproduce from text alone: branded product designs, IP/collab
-    artwork, logos, character likenesses, landmarks, specific clothing items, posters,
-    packaging. The renderer cannot draw "the official Uniqlo UT Gojo Satoru design"
-    from text — it needs a pixel reference.
-  - Avoid image_search only for objects that have a generic visual the renderer can
-    synthesize (a "red car", "a wooden chair", etc.).
+
+  --------------------------------------------------------------------------
+  SEARCH VS. NO-SEARCH FRAMEWORK (applies to every scenario, incl. pure T2I)
+  --------------------------------------------------------------------------
+  Default action is "none" (no search). Raise at least one search question
+  (web_search or image_search) ONLY when the prompt falls into one of the
+  MUST-search categories below — otherwise the generated image is likely to
+  "look right but get details wrong". Once the framework says search IS
+  warranted, also apply the DECOMPOSE-FIRST rule further down.
+
+  MUST search:
+    A. Specific named entities / proper nouns
+       - Real people / characters: "Taylor Swift at the Eiffel Tower",
+         "Sun Wukong in cyberpunk style". The model may not know someone's
+         current hairstyle or signature accessories, or may conflate
+         different characters. → image_search for the likeness.
+       - Specific landmarks / buildings with precise geometry: "I.M. Pei's
+         geometric windows at Suzhou Museum", "Olympus Mons on Mars".
+         Architecture / geology must be exact, not improvised. → image_search.
+       - Specific products with strict industrial design: "Porsche 911 GT3
+         RS front grille", "iPhone 15 Pro titanium frame", "Uniqlo UT Gojo
+         Satoru t-shirt design". The model easily gets headlight shapes,
+         button positions, proportions, or print artwork wrong. →
+         image_search for that exact product.
+    B. Strong time-sensitivity / news events
+       - "2024 Paris Olympics purple track", "the latest SpaceX Starship
+         explosion". Training data has a cutoff; the model doesn't know what
+         happened yesterday or the latest livery. → web_search for facts,
+         optionally image_search for current visuals.
+    C. Cross-domain / obscure historical-cultural knowledge
+       - "Ming Dynasty Wanli-era official robe patch patterns", "Aztec
+         Quetzalcoatl sacrifice scene". Easy to mis-attribute dynasty or
+         religious symbol (e.g., a Qing-era hat on a Ming figure). →
+         web_search + image_search.
+    D. Precise text / data visualization
+       - "2023 Q4 earnings bar chart, revenue 12B, profit 1.5B". Image
+         models are bad at arithmetic and tight layouts. → web_search for
+         the numbers; the renderer needs literal digits in the prompt.
+
+  MUST NOT search (route=none, empty questions list) — search adds latency,
+  noise, and over-constrains the renderer:
+    A. Pure style / art exploration
+       - "cyberpunk neon street", "a coffee cup in Van Gogh's Starry Night
+         brushstrokes", "minimalist white room". These are common in the
+         training set; search results bring watermarks, low-res, and bad
+         composition that pollute the prompt.
+    B. Abstract / mood / atmosphere
+       - "loneliness", "time passing made concrete", "dreamlike colors".
+         Search engines return literal interpretations (sad faces) that
+         constrain rather than help. Let the renderer improvise from text.
+    C. Common-knowledge / basic objects
+       - "an orange cat sleeping", "an apple on the grass". The model
+         already handles these well; search only adds latency and cost.
+    D. User explicitly asks for random / surprise
+       - "give me a random fantasy creature", "imagine a future city". The
+         user wants the model's hallucination / creativity; search anchors
+         the result in reality and kills the surprise.
+
+  --------------------------------------------------------------------------
+  DECOMPOSE FIRST, THEN ROUTE (applies once the framework above says search
+  IS needed)
+  --------------------------------------------------------------------------
+  List every distinct named visual entity in the request and emit ONE
+  image_search question PER entity. Examples of entities that ALWAYS need
+  their own image_search query:
+    * Named characters from games/anime/movies ("TOTK Link", "Gojo Satoru",
+      "Kingdom Hearts Sora") — each character gets its own query.
+    * Branded products / collab items / specific clothing designs
+      ("Uniqlo UT Gojo Satoru t-shirt", "Nike Air Jordan 1 Chicago") — the
+      product gets its own query.
+    * Logos, landmarks, packaging, posters, official artwork.
+  A multi-entity edit (e.g., "character X wearing Y", "X redrawn in style
+  of Y", "X holding Y") almost ALWAYS needs SEPARATE image_search queries —
+  one query for X (the subject) and one for Y (the attribute/style/object).
+  A single query will not return both, and the renderer cannot combine what
+  it has not seen.
+
+  ROLE EXAMPLES:
+    "TOTK Link wearing Uniqlo Gojo t-shirt"
+      → Q1 (image_search, role=subject)   "What does TOTK Link look like?"
+      → Q2 (image_search, role=attribute) "What is the design of the Uniqlo Gojo t-shirt?"
+    "Redraw my photo in Van Gogh's Starry Night style"
+      → Q1 (image_search, role=attribute) "Visual reference of Van Gogh's Starry Night"
+      (subject = user's photo; no image_search needed for it)
+    "Spiderman"
+      → Q1 (image_search, role=subject)   "What does Spiderman look like?"
+    "Draw the Eiffel Tower at sunset"
+      → Q1 (image_search, role=subject)   "Visual reference of the Eiffel Tower"
   - 0-6 questions is typical. Empty list is valid for fully-specified prompts.
+  - "Fully-specified" means the prompt contains enough descriptive detail about
+    subject, style, framing, and context that the renderer can produce it
+    faithfully from text alone. A detailed 50+ word prompt describing a fashion
+    photoshoot (subject, outfit, lighting, lens, color grading) is fully
+    specified — return an empty questions list, not a list of nitpicks. The
+    planner's job is to surface MISSING required context, not to invent
+    optional refinements.
 """
 
 INFO_PLANNING_USER_TMPL = """\
@@ -124,7 +187,6 @@ User request:
 Reference images provided: {n_refs}
 User-uploaded image descriptions: {image_description}
 Conversation turn index: {turn}
-Recent user preferences from profile: {profile}
 
 Return the JSON object only.
 """
@@ -167,13 +229,11 @@ class InformationPlanner:
         # trajectory for debugging.
         image_description = self._describe_user_images(user_ctx)
 
-        profile = state.memory.user_profile
         user_text = INFO_PLANNING_USER_TMPL.format(
             prompt=user_ctx.prompt,
             n_refs=len(user_ctx.reference_images),
             image_description=image_description or "(none)",
             turn=user_ctx.conversation_turn,
-            profile=json.dumps(profile, ensure_ascii=False) or "(none)",
         )
         data = self.llm.chat_json(
             system=INFO_PLANNING_SYSTEM,
@@ -671,8 +731,6 @@ def _format_memory(m: MemoryContext) -> str:
     parts = []
     if m.history_snippets:
         parts.append("history: " + " | ".join(m.history_snippets))
-    if m.user_profile:
-        parts.append("profile: " + json.dumps(m.user_profile, ensure_ascii=False))
     if m.kb_excerpts:
         parts.append("kb: " + json.dumps(m.kb_excerpts, ensure_ascii=False))
     return "\n".join(parts) if parts else "(none)"
