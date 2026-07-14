@@ -7,7 +7,7 @@ is the set of accumulated observations.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -117,7 +117,6 @@ class SearchContext:
 class MemoryContext:
     """Outputs of grounding via memory."""
     history_snippets: List[str] = field(default_factory=list)
-    user_profile: Dict[str, str] = field(default_factory=dict)
     kb_excerpts: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -155,7 +154,7 @@ class TrajectoryStep:
     description: str = ""
     inputs: Dict[str, Any] = field(default_factory=dict)
     outputs: Dict[str, Any] = field(default_factory=dict)
-    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def __repr__(self) -> str:
         return f"[{self.step_index:02d}] {self.action}: {self.description}"

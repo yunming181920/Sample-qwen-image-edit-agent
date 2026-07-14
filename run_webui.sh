@@ -32,8 +32,8 @@
 #   LLAMACPP_MODEL_PATH   (default: /mnt/sdb2/models/Qwen3.6-27B/Qwen3.6-27B-Q3_K_S.gguf)
 #   LLAMACPP_MMPROJ_PATH  (default: /mnt/sdb2/models/Qwen3.6-27B/mmproj-BF16.gguf)
 #   LLAMACPP_NGL      (default: 99)
-#   LLAMACPP_CTX      (default: 32768)
-#   LLAMACPP_EXTRA_ARGS (default: --jinja)
+#   LLAMACPP_CTX      (default: 8192; 16GB cards OOM at 32k with 27B+mmproj)
+#   LLAMACPP_EXTRA_ARGS (default: --jinja -np 1)
 
 set -euo pipefail
 
@@ -51,8 +51,10 @@ LLAMACPP_PORT="${LLAMACPP_PORT:-8081}"
 LLAMACPP_MODEL_PATH="${LLAMACPP_MODEL_PATH:-/mnt/sdb2/models/Qwen3.6-27B/Qwen3.6-27B-Q3_K_S.gguf}"
 LLAMACPP_MMPROJ_PATH="${LLAMACPP_MMPROJ_PATH:-/mnt/sdb2/models/Qwen3.6-27B/mmproj-BF16.gguf}"
 LLAMACPP_NGL="${LLAMACPP_NGL:-99}"
-LLAMACPP_CTX="${LLAMACPP_CTX:-32768}"
-LLAMACPP_EXTRA_ARGS="${LLAMACPP_EXTRA_ARGS:---jinja}"
+# 16GB: -c 8192 -np 1 is the floor — 27B Q3_K_S + mmproj + 32k ctx OOMs on the
+# first vision call (CUBLAS_STATUS_ALLOC_FAILED). Bump back up only on >=24GB.
+LLAMACPP_CTX="${LLAMACPP_CTX:-8192}"
+LLAMACPP_EXTRA_ARGS="${LLAMACPP_EXTRA_ARGS:---jinja -np 1}"
 
 # Startup wait timeout in seconds (per server).
 COMFYUI_START_TIMEOUT="${COMFYUI_START_TIMEOUT:-180}"
@@ -184,9 +186,16 @@ else
   echo "[run_webui] starting llama-server (log: $LLAMACPP_LOG)"
   # GGML_CUDA_REGISTER_HOST=1 enables pinned host memory so park (GPU->host)
   # and unpark (host->GPU) hit PCIe DMA bandwidth instead of malloc'd memcpy.
-  # shellcheck disable=SC2086
+  #
+  # LD_LIBRARY_PATH: prepend the freshly-built bin/ and /opt/rocm/lib so the
+  # HIP-enabled llama-server (libggml-hip.so + libamdhip64.so) wins over any
+  # CPU-only llama.cpp install the user may have on the global LD path
+  # (e.g. ~/tools/llama.cpp from .bashrc). Without this, llama-server loads
+  # the old CPU-only libggml and --list-devices returns nothing.
+  LLAMACPP_LIB_DIR="$(dirname "$LLAMACPP_BIN")"
   (
     exec env GGML_CUDA_REGISTER_HOST=1 \
+      LD_LIBRARY_PATH="$LLAMACPP_LIB_DIR:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
       "$LLAMACPP_BIN" \
         -m "$LLAMACPP_MODEL_PATH" \
         --mmproj "$LLAMACPP_MMPROJ_PATH" \
